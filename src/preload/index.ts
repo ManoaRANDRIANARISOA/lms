@@ -449,6 +449,10 @@ const api = {
     fetchStationErrors: (limit?: number) => ipcRenderer.invoke('telemetry:fetchStationErrors', limit),
     clearStationErrors: () => ipcRenderer.invoke('telemetry:clearStationErrors'),
     fetchWorkstationHeartbeats: () => ipcRenderer.invoke('telemetry:fetchWorkstationHeartbeats'),
+    runForensicAudit: () => ipcRenderer.invoke('telemetry:runForensicAudit'),
+    fetchForensicAudits: () => ipcRenderer.invoke('telemetry:fetchForensicAudits'),
+    exportForensicAudit: (payload: { format: 'html' | 'json'; audits: any[] }) =>
+      ipcRenderer.invoke('telemetry:exportForensicAudit', payload),
     broadcastRemoteCommand: (command: string, params?: any) =>
       ipcRenderer.invoke('telemetry:broadcastRemoteCommand', command, params),
     reportError: (context: string, message: string, details?: any) =>

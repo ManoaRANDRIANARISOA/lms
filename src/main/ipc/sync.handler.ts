@@ -2,7 +2,8 @@
  * sync.handler.ts — IPC Handlers for Cloud Synchronization & Queue Management
  */
 
-import { ipcMain, app } from 'electron'
+import { ipcMain, app, dialog } from 'electron'
+import * as fs from 'fs'
 import {
   syncWithCloud,
   checkCloudHealth,
@@ -21,6 +22,12 @@ import {
 import { scanStationInconsistencies, applyRemediation } from '../services/remediation.service'
 import { getCurrentUser } from '../auth/auth.service'
 import { TelemetryService } from '../services/telemetry.service'
+import {
+  runForensicAudit,
+  fetchCloudForensicAudits,
+  renderForensicReportHtml,
+  type ForensicAuditReport
+} from '../services/forensic-audit.service'
 
 export function registerSyncHandlers(): void {
   // --------------------------------------------
@@ -150,6 +157,52 @@ export function registerSyncHandlers(): void {
   ipcMain.handle('telemetry:broadcastRemoteCommand', async (_, command: string, params?: any) => {
     return TelemetryService.broadcastRemoteCommand(command, params)
   })
+
+  // --------------------------------------------
+  // FORENSIC AUDIT (POSTE vs SUPABASE + PASCOMA)
+  // --------------------------------------------
+  ipcMain.handle('telemetry:runForensicAudit', async () => {
+    try {
+      return await runForensicAudit({ uploadToCloud: true })
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle('telemetry:fetchForensicAudits', async () => {
+    try {
+      return await fetchCloudForensicAudits()
+    } catch (err: unknown) {
+      return { success: false, audits: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle(
+    'telemetry:exportForensicAudit',
+    async (_, payload: { format: 'html' | 'json'; audits: ForensicAuditReport[] }) => {
+      try {
+        const format = payload?.format === 'json' ? 'json' : 'html'
+        const audits = Array.isArray(payload?.audits) ? payload.audits : []
+        const stamp = new Date().toISOString().slice(0, 10)
+        const res = await dialog.showSaveDialog({
+          title: 'Exporter le rapport forensique multi-postes',
+          defaultPath: `audit-forensique-lms-${stamp}.${format}`,
+          filters: [
+            format === 'html'
+              ? { name: 'Rapport HTML', extensions: ['html'] }
+              : { name: 'Données JSON', extensions: ['json'] }
+          ]
+        })
+        if (res.canceled || !res.filePath) return { success: false, canceled: true }
+        const content =
+          format === 'json' ? JSON.stringify(audits, null, 2) : renderForensicReportHtml(audits)
+        fs.writeFileSync(res.filePath, content, 'utf-8')
+        return { success: true, filePath: res.filePath }
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
 
   // --------------------------------------------
   // RUN DEEP CONVERGENCE (SNAPSHOT RECONCILIATION)

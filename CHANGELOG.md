@@ -3,6 +3,22 @@
 Toutes les modifications notables apportées à ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/) et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [2.5.1] - 2026-12-01
+
+### 🔍 Fiabilisation Définitive de la Synchronisation & Audit Forensique Multi-Postes
+
+- **Correctifs moteur de synchronisation (`sync.service.ts`)** :
+  - Sélection exacte des colonnes distantes par table dans `processSyncQueue()` (suppression de l'échec silencieux sur les 19 tables sans `receipt_number` / `print_count`, et omission de `deleted` sur `cash_closures`).
+  - Capture de l'horodatage local d'origine *avant* estampillage `nowIso` pour que le contrôle anti-régression LWW fonctionne réellement ; si une divergence survient sur un champ métier avec Cloud plus récent, mise en quarantaine explicite (`Divergences Local ↔ Cloud`) au lieu d'un faux statut `synced`.
+  - Suppression de la purge silencieuse des éléments `quarantined` non-financiers dans `compactSyncQueue()` (`AGENTS.md §4`).
+  - Extension de `runDeepConvergence()` et `pullRemoteChanges()` : pagination `> 1000` généralisée, couverture de `student_fees`, `event_payments`, `personnel` et `cash_closures`, protection anti-écrasement des modifications locales plus récentes lors d'un `forceFullSync` avec champs divergents.
+- **Comparateur champ par champ & arbitrage humain (`field-comparator.ts`, `remediation.service.ts`, `DataConsistencyAssistant.tsx`)** :
+  - Détection sans faux positifs des lignes actives présentes des deux côtés dont certains champs diffèrent (même si `sync_status = 'synced'`).
+  - Arbitrage humain explicite (*« Conserver ce PC → envoyer vers Supabase »* vs *« Appliquer la version Supabase ici »*), sans jamais écraser en silence.
+- **Audit Forensique Multi-Postes en ligne (`forensic-audit.service.ts`, `ForensicAuditPanel.tsx`, `WorkstationMonitor.tsx`)** :
+  - Collecte complète en lecture seule (Poste ↔ Supabase + croisement PASCOMA par date de référence `2026-09-15`), déclenchable une fois automatiquement à la mise à jour ou à la demande via commande distante `forensic_audit_all`.
+  - Visualisation centralisée de tous les PC (`C1, C2, C3, C4`) depuis Supabase dans le *Moniteur des postes*, avec export optionnel en HTML ou JSON.
+
 ## [2.5.0] - 2026-12-01
 
 ### 🚀 Assistant de Cohérence Intelligent, Rapprochement PASCOMA & Convergence Multi-Postes Complète

@@ -6,7 +6,9 @@ export const LOCAL_ONLY_SETTINGS = new Set([
   'printer_name',
   'printer_copies',
   'email_logs',
-  'email_last_sent_date'
+  'email_last_sent_date',
+  'forensic_audit_last_version',
+  'last_executed_remote_command_id'
 ])
 
 export class SettingsRepository {

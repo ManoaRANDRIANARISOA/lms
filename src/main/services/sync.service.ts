@@ -7,6 +7,7 @@ import { app, BrowserWindow } from 'electron'
 import { v4 as uuidv4 } from 'uuid'
 import { LoggerService } from './logger.service'
 import { TelemetryService, isNetworkOrOfflineError } from './telemetry.service'
+import { computeRowFieldDiffs } from './field-comparator'
 
 const isDev = !app.isPackaged
 const candidateEnvPaths = [
@@ -118,7 +119,9 @@ export const LOCAL_ONLY_SETTINGS = new Set([
   'printer_name',
   'printer_copies',
   'email_logs',
-  'email_last_sent_date'
+  'email_last_sent_date',
+  'forensic_audit_last_version',
+  'last_executed_remote_command_id'
 ])
 
 
@@ -936,10 +939,7 @@ export function compactSyncQueue(): { deletedCount: number } {
     db.prepare("UPDATE class_subjects SET sync_status = 'synced'").run()
     db.prepare("UPDATE subjects SET sync_status = 'synced'").run()
 
-    // 2. Purge any non-financial items mistakenly quarantined
-    db.prepare("DELETE FROM sync_queue WHERE status = 'quarantined' AND table_name NOT IN ('student_payments', 'cash_journal')").run()
-
-    // 3. Deduplicate active entries per (table_name, record_id)
+    // 2. Deduplicate active entries per (table_name, record_id) without purging quarantined items (AGENTS.md §4)
     const info = db.prepare(`
       DELETE FROM sync_queue 
       WHERE status IN ('pending', 'error', 'failed', 'quarantined')
@@ -1276,6 +1276,11 @@ export async function runDeepConvergence(): Promise<{
     cashDeleted: number
     feesDeleted: number
     feesImported: number
+    eventsDeleted: number
+    eventsImported: number
+    personnelDeleted: number
+    personnelImported: number
+    closuresImported: number
     usersDeleted: number
     studentsCreated: number
     subjectsAligned: number
@@ -1284,6 +1289,7 @@ export async function runDeepConvergence(): Promise<{
     cashImported: number
     captivePaymentsEnqueued: number
     captiveCashEnqueued: number
+    captiveFeesEnqueued: number
   }
   error?: string
 }> {
@@ -1293,6 +1299,11 @@ export async function runDeepConvergence(): Promise<{
     cashDeleted: 0,
     feesDeleted: 0,
     feesImported: 0,
+    eventsDeleted: 0,
+    eventsImported: 0,
+    personnelDeleted: 0,
+    personnelImported: 0,
+    closuresImported: 0,
     usersDeleted: 0,
     studentsCreated: 0,
     subjectsAligned: 0,
@@ -1300,7 +1311,8 @@ export async function runDeepConvergence(): Promise<{
     paymentsImported: 0,
     cashImported: 0,
     captivePaymentsEnqueued: 0,
-    captiveCashEnqueued: 0
+    captiveCashEnqueued: 0,
+    captiveFeesEnqueued: 0
   }
 
   if (!supabaseUrl || !supabaseKey) {
@@ -1326,60 +1338,156 @@ export async function runDeepConvergence(): Promise<{
     return rows
   }
 
+  const fetchAllRemoteRows = async (
+    tableName: string,
+    selectCols: string,
+    filterActive: boolean
+  ): Promise<any[]> => {
+    const rows: any[] = []
+    let page = 0
+    while (true) {
+      const from = page * 1000
+      let q = supabase.from(tableName).select(selectCols)
+      if (filterActive) q = q.eq('deleted', false)
+      const { data, error } = await q.order('id', { ascending: true }).range(from, from + 999)
+      if (error || !data || data.length === 0) break
+      rows.push(...data)
+      if (data.length < 1000) break
+      page++
+    }
+    return rows
+  }
+
+  const insertMissingRowsFromCloud = (
+    tableName: string,
+    remoteRows: any[],
+    hasDeletedCol: boolean = true
+  ): number => {
+    if (!remoteRows.length) return 0
+    const colNames = new Set(
+      (db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map((c) => c.name)
+    )
+    let imported = 0
+    const tx = db.transaction((list: any[]) => {
+      for (const row of list) {
+        const local = db.prepare(`SELECT id FROM ${tableName} WHERE id = ?`).get(row.id)
+        if (!local) {
+          const toSave: any = { ...row, sync_status: 'synced' }
+          if (hasDeletedCol) toSave.deleted = 0
+          for (const k of Object.keys(toSave)) {
+            if (!colNames.has(k)) {
+              delete toSave[k]
+              continue
+            }
+            const v = toSave[k]
+            if (typeof v === 'boolean') toSave[k] = v ? 1 : 0
+            else if (typeof v === 'object' && v !== null) toSave[k] = JSON.stringify(v)
+          }
+          const cols = Object.keys(toSave)
+          const placeholders = cols.map(() => '?').join(', ')
+          const info = db
+            .prepare(`INSERT OR IGNORE INTO ${tableName} (${cols.join(', ')}) VALUES (${placeholders})`)
+            .run(...cols.map((k) => toSave[k]))
+          imported += info.changes
+        }
+      }
+    })
+    tx(remoteRows)
+    return imported
+  }
+
   try {
-    // 0. Compact local outbox queue first
+    // 0. Compact local outbox queue first (sans purger les quarantaines)
     const compRes = compactSyncQueue()
     result.queueCompacted = compRes.deletedCount
 
-    // 1. Align deleted tombstones from Supabase (paginé > 1000 lignes + student_fees inclus)
-    const [delStudents, delPayments, delCash, delFees, delSubs, delUsers] = await Promise.all([
-      fetchAllDeletedIds('students'),
-      fetchAllDeletedIds('student_payments'),
-      fetchAllDeletedIds('cash_journal'),
-      fetchAllDeletedIds('student_fees'),
-      fetchAllDeletedIds('subjects'),
-      fetchAllDeletedIds('users')
-    ])
+    // 1. Align deleted tombstones from Supabase (paginé > 1000 lignes)
+    const [delStudents, delPayments, delCash, delFees, delEventPayments, delPersonnel, delSubs, delUsers] =
+      await Promise.all([
+        fetchAllDeletedIds('students'),
+        fetchAllDeletedIds('student_payments'),
+        fetchAllDeletedIds('cash_journal'),
+        fetchAllDeletedIds('student_fees'),
+        fetchAllDeletedIds('event_payments'),
+        fetchAllDeletedIds('personnel'),
+        fetchAllDeletedIds('subjects'),
+        fetchAllDeletedIds('users')
+      ])
 
     const applyTombstones = db.transaction(() => {
+      const hasUnresolved = (tbl: string, id: string) =>
+        Boolean(
+          db
+            .prepare(
+              `SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND status IN ('pending','error','quarantined','failed') AND action != 'delete'`
+            )
+            .get(tbl, id)
+        )
+
       for (const s of delStudents) {
+        if (hasUnresolved('students', s.id)) continue
         const activeChildren = db
           .prepare('SELECT COUNT(*) as c FROM student_payments WHERE student_id = ? AND deleted = 0')
           .get(s.id) as { c: number }
         if (activeChildren.c > 0) continue
-        const info = db.prepare("UPDATE students SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(s.updated_at || new Date().toISOString(), s.id)
+        const info = db
+          .prepare("UPDATE students SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(s.updated_at || new Date().toISOString(), s.id)
         result.studentsDeleted += info.changes
       }
       for (const p of delPayments) {
-        const info = db.prepare("UPDATE student_payments SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(p.updated_at || new Date().toISOString(), p.id)
+        if (hasUnresolved('student_payments', p.id)) continue
+        const info = db
+          .prepare("UPDATE student_payments SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(p.updated_at || new Date().toISOString(), p.id)
         result.paymentsDeleted += info.changes
       }
       for (const cj of delCash) {
-        const info = db.prepare("UPDATE cash_journal SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(cj.updated_at || new Date().toISOString(), cj.id)
+        if (hasUnresolved('cash_journal', cj.id)) continue
+        const info = db
+          .prepare("UPDATE cash_journal SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(cj.updated_at || new Date().toISOString(), cj.id)
         result.cashDeleted += info.changes
       }
       for (const f of delFees) {
-        const info = db.prepare("UPDATE student_fees SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(f.updated_at || new Date().toISOString(), f.id)
+        if (hasUnresolved('student_fees', f.id)) continue
+        const info = db
+          .prepare("UPDATE student_fees SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(f.updated_at || new Date().toISOString(), f.id)
         result.feesDeleted += info.changes
       }
+      for (const ep of delEventPayments) {
+        if (hasUnresolved('event_payments', ep.id)) continue
+        const info = db
+          .prepare("UPDATE event_payments SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(ep.updated_at || new Date().toISOString(), ep.id)
+        result.eventsDeleted += info.changes
+      }
+      for (const pe of delPersonnel) {
+        if (hasUnresolved('personnel', pe.id)) continue
+        const info = db
+          .prepare("UPDATE personnel SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(pe.updated_at || new Date().toISOString(), pe.id)
+        result.personnelDeleted += info.changes
+      }
       for (const sub of delSubs) {
-        const info = db.prepare("UPDATE subjects SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(sub.updated_at || new Date().toISOString(), sub.id)
+        const info = db
+          .prepare("UPDATE subjects SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(sub.updated_at || new Date().toISOString(), sub.id)
         result.subjectsAligned += info.changes
       }
       for (const u of delUsers) {
-        const info = db.prepare("UPDATE users SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(u.updated_at || new Date().toISOString(), u.id)
+        const info = db
+          .prepare("UPDATE users SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0")
+          .run(u.updated_at || new Date().toISOString(), u.id)
         result.usersDeleted += info.changes
       }
     })
     applyTombstones()
 
-    // 2. Fetch missing active students from Supabase (deleted = false) that do not exist locally
-    const { data: remoteActiveStudents } = await supabase
-      .from('students')
-      .select('*')
-      .eq('deleted', false)
-
-    if (remoteActiveStudents && remoteActiveStudents.length > 0) {
+    // 2. Fetch missing active students (paginé > 1000)
+    const remoteActiveStudents = await fetchAllRemoteRows('students', '*', true)
+    if (remoteActiveStudents.length > 0) {
       const insertMissingStudents = db.transaction(() => {
         for (const st of remoteActiveStudents) {
           const local = db.prepare('SELECT id, deleted, updated_at FROM students WHERE id = ?').get(st.id) as any
@@ -1400,9 +1508,7 @@ export async function runDeepConvergence(): Promise<{
                   (existingWithReg.last_name || '').trim().toLowerCase() === (recordToSave.last_name || '').trim().toLowerCase()
 
                 if (sameName) {
-                  const oldId = existingWithReg.id
-                  const newId = st.id
-                  mergeStudentRecordsSafe(oldId, newId)
+                  mergeStudentRecordsSafe(existingWithReg.id, st.id)
                 } else {
                   const yearPrefix = (recordToSave.registration_number.match(/^(\d{4})/) || [null, new Date().getFullYear().toString()])[1]
                   const maxLocal = db.prepare(`
@@ -1434,8 +1540,6 @@ export async function runDeepConvergence(): Promise<{
             db.prepare(`INSERT OR REPLACE INTO students (${cols.join(', ')}) VALUES (${placeholders})`).run(...values)
             result.studentsCreated++
           } else if (local.deleted === 1) {
-            // LWW : ne ressusciter que si la version cloud est au moins aussi récente
-            // que la tombstone locale (une suppression locale plus récente fait foi).
             const localTs = new Date(local.updated_at || '2000-01-01').getTime()
             const remoteTs = new Date(st.updated_at || '2000-01-01').getTime()
             if (remoteTs >= localTs) {
@@ -1448,13 +1552,9 @@ export async function runDeepConvergence(): Promise<{
       insertMissingStudents()
     }
 
-    // 2.5 Align local subjects and class_subjects with Supabase
-    const { data: remoteSubjects } = await supabase
-      .from('subjects')
-      .select('id, name')
-      .eq('deleted', false)
-
-    if (remoteSubjects && remoteSubjects.length > 0) {
+    // 2.5 Align local subjects
+    const remoteSubjects = await fetchAllRemoteRows('subjects', 'id, name', true)
+    if (remoteSubjects.length > 0) {
       const alignSubjectsTx = db.transaction(() => {
         for (const remSub of remoteSubjects) {
           const localSameName = db
@@ -1463,7 +1563,6 @@ export async function runDeepConvergence(): Promise<{
           if (localSameName) {
             const oldId = localSameName.id
             const newId = remSub.id
-            console.log(`[Deep Convergence] Remapping local subject '${localSameName.name}' from ${oldId} to ${newId}`)
             db.prepare("UPDATE subjects SET id = ?, sync_status = 'synced' WHERE id = ?").run(newId, oldId)
             db.prepare('UPDATE class_subjects SET subject_id = ? WHERE subject_id = ?').run(newId, oldId)
             db.prepare('UPDATE grades SET subject_id = ? WHERE subject_id = ?').run(newId, oldId)
@@ -1475,289 +1574,149 @@ export async function runDeepConvergence(): Promise<{
       alignSubjectsTx()
     }
 
-    // 2.55 Deep Pull: Fetch and align parent_events from Supabase (e.g. Fêtes de Noël)
-    const { data: remoteParentEvents } = await supabase
-      .from('parent_events')
-      .select('*')
-      .eq('deleted', false)
+    // 2.6 Deep Pull paginé de toutes les tables critiques (sans doublon de code)
+    const remoteEvents = await fetchAllRemoteRows('parent_events', '*', true)
+    insertMissingRowsFromCloud('parent_events', remoteEvents, true)
 
-    if (remoteParentEvents && remoteParentEvents.length > 0) {
-      const peColsInfo = db.prepare('PRAGMA table_info(parent_events)').all() as any[]
-      const peColNames = new Set(peColsInfo.map((c) => c.name))
-      const alignEventsTx = db.transaction(() => {
-        for (const ev of remoteParentEvents) {
-          const local = db.prepare('SELECT id FROM parent_events WHERE id = ?').get(ev.id)
-          if (!local) {
-            const evToSave: any = { ...ev, sync_status: 'synced', deleted: 0 }
-            for (const k of Object.keys(evToSave)) {
-              if (!peColNames.has(k)) delete evToSave[k]
-              else if (typeof evToSave[k] === 'boolean') evToSave[k] = evToSave[k] ? 1 : 0
-              else if (typeof evToSave[k] === 'object' && evToSave[k] !== null) evToSave[k] = JSON.stringify(evToSave[k])
-            }
-            const cols = Object.keys(evToSave)
-            const placeholders = cols.map(() => '?').join(', ')
-            db.prepare(`INSERT OR REPLACE INTO parent_events (${cols.join(', ')}) VALUES (${placeholders})`).run(...Object.values(evToSave))
-          }
-        }
-      })
-      alignEventsTx()
-    }
+    const remotePayments = await fetchAllRemoteRows('student_payments', '*', true)
+    result.paymentsImported += insertMissingRowsFromCloud('student_payments', remotePayments, true)
 
-    // 2.6 Deep Pull: Fetch missing active payments from Supabase (deleted = false) that do not exist locally
-    let pPage = 0
-    let hasMorePayments = true
-    const pColsInfo = db.prepare('PRAGMA table_info(student_payments)').all() as any[]
-    const pColNames = new Set(pColsInfo.map((c) => c.name))
+    const remoteCash = await fetchAllRemoteRows('cash_journal', '*', true)
+    result.cashImported += insertMissingRowsFromCloud('cash_journal', remoteCash, true)
 
-    while (hasMorePayments) {
-      const from = pPage * 1000
-      const to = from + 999
-      const { data: remotePayments, error: pErr } = await supabase
-        .from('student_payments')
-        .select('*')
-        .eq('deleted', false)
-        .order('id', { ascending: true })
-        .range(from, to)
+    const remoteFees = await fetchAllRemoteRows('student_fees', '*', true)
+    result.feesImported += insertMissingRowsFromCloud('student_fees', remoteFees, true)
 
-      if (pErr || !remotePayments || remotePayments.length === 0) {
-        hasMorePayments = false
-        break
-      }
+    const remoteEventPayments = await fetchAllRemoteRows('event_payments', '*', true)
+    result.eventsImported += insertMissingRowsFromCloud('event_payments', remoteEventPayments, true)
 
-      const insertMissingPaymentsTx = db.transaction((pList: any[]) => {
-        for (const p of pList) {
-          const local = db.prepare('SELECT id FROM student_payments WHERE id = ?').get(p.id)
-          if (!local) {
-            const pToSave: any = { ...p, sync_status: 'synced', deleted: 0 }
-            for (const k of Object.keys(pToSave)) {
-              if (!pColNames.has(k)) {
-                delete pToSave[k]
-                continue
-              }
-              const v = pToSave[k]
-              if (typeof v === 'boolean') pToSave[k] = v ? 1 : 0
-              else if (typeof v === 'object' && v !== null) pToSave[k] = JSON.stringify(v)
-            }
-            const cols = Object.keys(pToSave)
-            const placeholders = cols.map(() => '?').join(', ')
-            db.prepare(`INSERT OR IGNORE INTO student_payments (${cols.join(', ')}) VALUES (${placeholders})`).run(...Object.values(pToSave))
-            result.paymentsImported++
-          }
-        }
-      })
-      insertMissingPaymentsTx(remotePayments)
-      if (remotePayments.length < 1000) {
-        hasMorePayments = false
-      } else {
-        pPage++
-      }
-    }
+    const remotePersonnel = await fetchAllRemoteRows('personnel', '*', true)
+    result.personnelImported += insertMissingRowsFromCloud('personnel', remotePersonnel, true)
 
-    // 2.7 Deep Pull: Fetch missing active cash journal from Supabase (deleted = false) that do not exist locally
-    let cPage = 0
-    let hasMoreCash = true
-    const cColsInfo = db.prepare('PRAGMA table_info(cash_journal)').all() as any[]
-    const cColNames = new Set(cColsInfo.map((c) => c.name))
+    const remoteClosures = await fetchAllRemoteRows('cash_closures', '*', false)
+    result.closuresImported += insertMissingRowsFromCloud('cash_closures', remoteClosures, false)
 
-    while (hasMoreCash) {
-      const from = cPage * 1000
-      const to = from + 999
-      const { data: remoteCash, error: cErr } = await supabase
-        .from('cash_journal')
-        .select('*')
-        .eq('deleted', false)
-        .order('id', { ascending: true })
-        .range(from, to)
-
-      if (cErr || !remoteCash || remoteCash.length === 0) {
-        hasMoreCash = false
-        break
-      }
-
-      const insertMissingCashTx = db.transaction((cList: any[]) => {
-        for (const c of cList) {
-          const local = db.prepare('SELECT id FROM cash_journal WHERE id = ?').get(c.id)
-          if (!local) {
-            const cToSave: any = { ...c, sync_status: 'synced', deleted: 0 }
-            for (const k of Object.keys(cToSave)) {
-              if (!cColNames.has(k)) {
-                delete cToSave[k]
-                continue
-              }
-              const v = cToSave[k]
-              if (typeof v === 'boolean') cToSave[k] = v ? 1 : 0
-              else if (typeof v === 'object' && v !== null) cToSave[k] = JSON.stringify(v)
-            }
-            const cols = Object.keys(cToSave)
-            const placeholders = cols.map(() => '?').join(', ')
-            db.prepare(`INSERT OR IGNORE INTO cash_journal (${cols.join(', ')}) VALUES (${placeholders})`).run(...Object.values(cToSave))
-            result.cashImported++
-          }
-        }
-      })
-      insertMissingCashTx(remoteCash)
-      if (remoteCash.length < 1000) {
-        hasMoreCash = false
-      } else {
-        cPage++
-      }
-    }
-
-    // Deep Pull: Fetch missing active student_fees (deleted = false)
-    let fPage = 0
-    const fColsInfo = db.prepare('PRAGMA table_info(student_fees)').all() as any[]
-    const fColNames = new Set(fColsInfo.map((c) => c.name))
-    while (true) {
-      const from = fPage * 1000
-      const { data: remoteFees, error: fErr } = await supabase
-        .from('student_fees')
-        .select('*')
-        .eq('deleted', false)
-        .order('id', { ascending: true })
-        .range(from, from + 999)
-      if (fErr || !remoteFees || remoteFees.length === 0) break
-      const insertMissingFeesTx = db.transaction((fList: any[]) => {
-        for (const f of fList) {
-          const local = db.prepare('SELECT id FROM student_fees WHERE id = ?').get(f.id)
-          if (!local) {
-            const fToSave: any = { ...f, sync_status: 'synced', deleted: 0 }
-            for (const k of Object.keys(fToSave)) {
-              if (!fColNames.has(k)) {
-                delete fToSave[k]
-                continue
-              }
-              const v = fToSave[k]
-              if (typeof v === 'boolean') fToSave[k] = v ? 1 : 0
-              else if (typeof v === 'object' && v !== null) fToSave[k] = JSON.stringify(v)
-            }
-            const cols = Object.keys(fToSave)
-            const placeholders = cols.map(() => '?').join(', ')
-            const inf = db.prepare(`INSERT OR IGNORE INTO student_fees (${cols.join(', ')}) VALUES (${placeholders})`).run(...Object.values(fToSave))
-            result.feesImported += inf.changes
-          }
-        }
-      })
-      insertMissingFeesTx(remoteFees)
-      if (remoteFees.length < 1000) break
-      fPage++
-    }
-
-    // 2.8 Captive Outbox Healer: Discover genuine captive local records never received by Supabase (e.g. C3 unpushed records)
+    // 2.8 Captive Outbox Healer (toutes tables financières & fiches) :
+    // N'enfile un élément local absent du Cloud QUE s'il n'est ni déjà supprimé côté Cloud,
+    // ni en collision sur une contrainte unique existante, ni déjà géré dans la file/quarantaine.
     try {
-      // 1. Fetch all cloud student IDs
-      const allCloudStudentIds = new Set<string>()
-      let pageS = 0
-      while (true) {
-        const { data: sData } = await supabase
-          .from('students')
-          .select('id')
-          .order('id', { ascending: true })
-          .range(pageS * 1000, pageS * 1000 + 999)
-        if (!sData || sData.length === 0) break
-        for (const r of sData) allCloudStudentIds.add(r.id)
-        if (sData.length < 1000) break
-        pageS++
-      }
+      const [allCloudStudentIds, allCloudPaymentIds, allCloudCashIds, cloudFeeMeta, cloudEpMeta, cloudClosureIds] =
+        await Promise.all([
+          fetchAllRemoteRows('students', 'id', false).then((r) => new Set(r.map((x) => x.id))),
+          fetchAllRemoteRows('student_payments', 'id', false).then((r) => new Set(r.map((x) => x.id))),
+          fetchAllRemoteRows('cash_journal', 'id', false).then((r) => new Set(r.map((x) => x.id))),
+          fetchAllRemoteRows('student_fees', 'id, student_id, school_year, deleted', false),
+          fetchAllRemoteRows('event_payments', 'id, event_id, student_id, deleted', false),
+          fetchAllRemoteRows('cash_closures', 'id', false).then((r) => new Set(r.map((x) => x.id)))
+        ])
 
-      // Check and heal captive local active students
-      const localActiveStudents = db.prepare('SELECT * FROM students WHERE deleted = 0').all() as any[]
-      for (const s of localActiveStudents) {
-        if (!allCloudStudentIds.has(s.id)) {
-          db.prepare("DELETE FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND status != 'pending'").run(s.id)
-          const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND status = 'pending'").get(s.id)
-          if (!activePending) {
-            const payload = { ...s }
-            delete payload.sync_status
-            addToSyncQueue('students', s.id, 'create', payload)
-            db.prepare("UPDATE students SET sync_status = 'pending' WHERE id = ?").run(s.id)
-            result.studentsCreated++
-          }
+      const delStudentSet = new Set(delStudents.map((d) => d.id))
+      const delPaymentSet = new Set(delPayments.map((d) => d.id))
+      const delCashSet = new Set(delCash.map((d) => d.id))
+      const cloudFeeIds = new Set(cloudFeeMeta.map((f) => f.id))
+      const cloudActiveFeePairs = new Set(
+        cloudFeeMeta.filter((f) => !f.deleted).map((f) => `${f.student_id}|${String(f.school_year || '').replace(/['"]/g, '').trim()}`)
+      )
+      const cloudEpIds = new Set(cloudEpMeta.map((e) => e.id))
+      const cloudActiveEpPairs = new Set(
+        cloudEpMeta.filter((e) => !e.deleted).map((e) => `${e.event_id}|${e.student_id}`)
+      )
+
+      const hasQuarantinedOrFailed = (tbl: string, rid: string) =>
+        Boolean(
+          db
+            .prepare("SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND status IN ('quarantined','failed','error')")
+            .get(tbl, rid)
+        )
+
+      for (const s of db.prepare('SELECT * FROM students WHERE deleted = 0').all() as any[]) {
+        if (allCloudStudentIds.has(s.id) || delStudentSet.has(s.id) || hasQuarantinedOrFailed('students', s.id)) continue
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND status = 'pending'").get(s.id)
+        if (!activePending) {
+          const payload = { ...s }
+          delete payload.sync_status
+          addToSyncQueue('students', s.id, 'create', payload)
+          db.prepare("UPDATE students SET sync_status = 'pending' WHERE id = ?").run(s.id)
+          result.studentsCreated++
         }
       }
 
-      // 2. Fetch all cloud payment IDs
-      const allCloudPaymentIds = new Set<string>()
-      let pageP = 0
-      while (true) {
-        const { data: cData } = await supabase
-          .from('student_payments')
-          .select('id')
-          .order('id', { ascending: true })
-          .range(pageP * 1000, pageP * 1000 + 999)
-        if (!cData || cData.length === 0) break
-        for (const r of cData) allCloudPaymentIds.add(r.id)
-        if (cData.length < 1000) break
-        pageP++
-      }
-
-      const localActivePayments = db.prepare('SELECT * FROM student_payments WHERE deleted = 0').all() as any[]
-      for (const p of localActivePayments) {
-        if (!allCloudPaymentIds.has(p.id)) {
-          // Purge stale non-pending items from queue so they don't block healing
-          db.prepare("DELETE FROM sync_queue WHERE table_name = 'student_payments' AND record_id = ? AND status != 'pending'").run(p.id)
-
-          // If the student doesn't exist in cloud, make sure local student is queued first
-          if (p.student_id && !allCloudStudentIds.has(p.student_id)) {
-            const localStudent = db.prepare('SELECT * FROM students WHERE id = ?').get(p.student_id) as any
-            if (localStudent && !localStudent.deleted) {
-              const studentInQueue = db.prepare("SELECT id FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND status = 'pending'").get(localStudent.id)
-              if (!studentInQueue) {
-                const sPayload = { ...localStudent }
-                delete sPayload.sync_status
-                addToSyncQueue('students', localStudent.id, 'create', sPayload)
-                db.prepare("UPDATE students SET sync_status = 'pending' WHERE id = ?").run(localStudent.id)
-              }
-            }
+      for (const p of db.prepare('SELECT * FROM student_payments WHERE deleted = 0').all() as any[]) {
+        if (allCloudPaymentIds.has(p.id) || delPaymentSet.has(p.id) || hasQuarantinedOrFailed('student_payments', p.id)) continue
+        if (p.student_id && !allCloudStudentIds.has(p.student_id)) {
+          const localStudent = db.prepare('SELECT * FROM students WHERE id = ? AND deleted = 0').get(p.student_id) as any
+          if (localStudent && !db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND status = 'pending'").get(localStudent.id)) {
+            const sPayload = { ...localStudent }
+            delete sPayload.sync_status
+            addToSyncQueue('students', localStudent.id, 'create', sPayload)
+            db.prepare("UPDATE students SET sync_status = 'pending' WHERE id = ?").run(localStudent.id)
           }
-
-          const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'student_payments' AND record_id = ? AND status = 'pending'").get(p.id)
-          if (!activePending) {
-            const payload = { ...p }
-            delete payload.sync_status
-            addToSyncQueue('student_payments', p.id, 'create', payload)
-            db.prepare("UPDATE student_payments SET sync_status = 'pending' WHERE id = ?").run(p.id)
-            result.captivePaymentsEnqueued++
-          }
+        }
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'student_payments' AND record_id = ? AND status = 'pending'").get(p.id)
+        if (!activePending) {
+          const payload = { ...p }
+          delete payload.sync_status
+          addToSyncQueue('student_payments', p.id, 'create', payload)
+          db.prepare("UPDATE student_payments SET sync_status = 'pending' WHERE id = ?").run(p.id)
+          result.captivePaymentsEnqueued++
         }
       }
 
-      // 3. Fetch all cloud cash journal IDs
-      const allCloudCashIds = new Set<string>()
-      let pageC = 0
-      while (true) {
-        const { data: cData } = await supabase
-          .from('cash_journal')
-          .select('id')
-          .order('id', { ascending: true })
-          .range(pageC * 1000, pageC * 1000 + 999)
-        if (!cData || cData.length === 0) break
-        for (const r of cData) allCloudCashIds.add(r.id)
-        if (cData.length < 1000) break
-        pageC++
+      for (const c of db.prepare('SELECT * FROM cash_journal WHERE deleted = 0').all() as any[]) {
+        if (allCloudCashIds.has(c.id) || delCashSet.has(c.id) || hasQuarantinedOrFailed('cash_journal', c.id)) continue
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'cash_journal' AND record_id = ? AND status = 'pending'").get(c.id)
+        if (!activePending) {
+          const payload = { ...c }
+          delete payload.sync_status
+          addToSyncQueue('cash_journal', c.id, 'create', payload)
+          db.prepare("UPDATE cash_journal SET sync_status = 'pending' WHERE id = ?").run(c.id)
+          result.captiveCashEnqueued++
+        }
       }
 
-      const localActiveCash = db.prepare('SELECT * FROM cash_journal WHERE deleted = 0').all() as any[]
-      for (const c of localActiveCash) {
-        if (!allCloudCashIds.has(c.id)) {
-          // Purge stale non-pending items from queue so they don't block healing
-          db.prepare("DELETE FROM sync_queue WHERE table_name = 'cash_journal' AND record_id = ? AND status != 'pending'").run(c.id)
+      for (const f of db.prepare('SELECT * FROM student_fees WHERE deleted = 0').all() as any[]) {
+        if (cloudFeeIds.has(f.id) || hasQuarantinedOrFailed('student_fees', f.id)) continue
+        const pairKey = `${f.student_id}|${String(f.school_year || '').replace(/['"]/g, '').trim()}`
+        // Si le Cloud détient déjà une fiche active pour (student_id, school_year), ne pas provoquer 23505 :
+        // ce cas relève du rapprochement duplicate_fee dans l'Assistant.
+        if (cloudActiveFeePairs.has(pairKey)) continue
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'student_fees' AND record_id = ? AND status = 'pending'").get(f.id)
+        if (!activePending) {
+          const payload = { ...f }
+          delete payload.sync_status
+          addToSyncQueue('student_fees', f.id, 'create', payload)
+          db.prepare("UPDATE student_fees SET sync_status = 'pending' WHERE id = ?").run(f.id)
+          result.captiveFeesEnqueued++
+        }
+      }
 
-          const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'cash_journal' AND record_id = ? AND status = 'pending'").get(c.id)
-          if (!activePending) {
-            const payload = { ...c }
-            delete payload.sync_status
-            addToSyncQueue('cash_journal', c.id, 'create', payload)
-            db.prepare("UPDATE cash_journal SET sync_status = 'pending' WHERE id = ?").run(c.id)
-            result.captiveCashEnqueued++
-          }
+      for (const ep of db.prepare('SELECT * FROM event_payments WHERE deleted = 0').all() as any[]) {
+        if (cloudEpIds.has(ep.id) || hasQuarantinedOrFailed('event_payments', ep.id)) continue
+        if (cloudActiveEpPairs.has(`${ep.event_id}|${ep.student_id}`)) continue
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'event_payments' AND record_id = ? AND status = 'pending'").get(ep.id)
+        if (!activePending) {
+          const payload = { ...ep }
+          delete payload.sync_status
+          addToSyncQueue('event_payments', ep.id, 'create', payload)
+          db.prepare("UPDATE event_payments SET sync_status = 'pending' WHERE id = ?").run(ep.id)
+        }
+      }
+
+      for (const cc of db.prepare('SELECT * FROM cash_closures').all() as any[]) {
+        if (cloudClosureIds.has(cc.id) || hasQuarantinedOrFailed('cash_closures', cc.id)) continue
+        const activePending = db.prepare("SELECT 1 FROM sync_queue WHERE table_name = 'cash_closures' AND record_id = ? AND status = 'pending'").get(cc.id)
+        if (!activePending) {
+          const payload = { ...cc }
+          delete payload.sync_status
+          addToSyncQueue('cash_closures', cc.id, 'create', payload)
+          db.prepare("UPDATE cash_closures SET sync_status = 'pending' WHERE id = ?").run(cc.id)
         }
       }
     } catch (captiveErr) {
       console.warn('[Deep Convergence] Notice on captive check:', captiveErr)
     }
 
-    // 3. Pull intégral de toutes les tables (forceFullSync) : rattrape les lignes manquées
-    // par le curseur incrémental (fiches de frais, élèves, etc.) sur tous les postes.
+    // 3. Pull intégral avec préservation stricte des divergences locales plus récentes
     await pullRemoteChanges(true)
 
     // 4. Publish heartbeat immediately to reflect clean counts on the matrix dashboard
@@ -1807,6 +1766,11 @@ export async function executeRemoteCommandsIfAny(): Promise<boolean> {
       if (parsed.command === 'reconcile_all') {
         await runDeepConvergence()
         reconcilePendingOutbox()
+      } else if (parsed.command === 'forensic_audit_all') {
+        const { runForensicAudit } = await import('./forensic-audit.service')
+        await runForensicAudit({ uploadToCloud: true }).catch((e) =>
+          console.warn('[Remote Command] forensic_audit_all error:', e)
+        )
       }
 
       // Mark command executed locally
@@ -1906,6 +1870,33 @@ export async function syncWithCloud(forceFullSync: boolean = false) {
     // Publish workstation status heartbeat to cloud for real-time multi-station convergence
     await TelemetryService.publishWorkstationHeartbeat().catch(() => {})
 
+    // Auto-collecte forensique lecture seule 1 seule fois par version (ex. v2.5.1) sur chaque poste
+    try {
+      const appVer = app.getVersion() || '2.5.1'
+      const lastVerRow = db
+        .prepare("SELECT value FROM settings WHERE key = 'forensic_audit_last_version'")
+        .get() as { value?: string } | undefined
+      let recordedVer = lastVerRow?.value || ''
+      try {
+        const p = JSON.parse(recordedVer)
+        if (typeof p === 'string') recordedVer = p
+      } catch {}
+      if (recordedVer !== appVer) {
+        setTimeout(() => {
+          import('./forensic-audit.service')
+            .then(({ runForensicAudit }) => runForensicAudit({ uploadToCloud: true }))
+            .then((res) => {
+              if (res?.uploaded) {
+                db.prepare(
+                  "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('forensic_audit_last_version', ?, CURRENT_TIMESTAMP)"
+                ).run(JSON.stringify(appVer))
+              }
+            })
+            .catch(() => {})
+        }, 1500)
+      }
+    } catch {}
+
     const finalStatus = getSyncQueueStatus()
     const totalBlocked = finalStatus.errorCount + finalStatus.failedCount + finalStatus.quarantinedCount
     const hasUnsyncedItems = finalStatus.pendingCount > 0 || totalBlocked > 0
@@ -1992,8 +1983,25 @@ const TABLE_DEPENDENCIES: Record<string, string[]> = {
   canteen_attendance: ['students']
 }
 
-function sanitizeRowPayload(tableName: string, action: string, rawData: any, recordId: string): any {
+function getRemoteSyncMetaColumns(tableName: string): string {
+  if (tableName === 'student_payments' || tableName === 'cash_journal') {
+    return 'id, updated_at, deleted, receipt_number, print_count, last_printed_at, last_printed_by'
+  }
+  if (tableName === 'cash_closures') {
+    return 'id, updated_at'
+  }
+  return 'id, updated_at, deleted'
+}
+
+function sanitizeRowPayload(
+  tableName: string,
+  action: string,
+  rawData: any,
+  recordId: string,
+  outMeta?: { originalUpdatedAt?: string }
+): any {
   let payload = { ...rawData }
+  const queuedUpdatedAt = rawData?.updated_at
 
   if (tableName === 'settings') {
     if (!payload.key && recordId) payload.key = recordId
@@ -2012,6 +2020,10 @@ function sanitizeRowPayload(tableName: string, action: string, rawData: any, rec
     }
   } catch {
     // Ignore local merge error
+  }
+
+  if (outMeta) {
+    outMeta.originalUpdatedAt = String(queuedUpdatedAt || payload.updated_at || '')
   }
 
   // Strip local SQLite-only columns that do not exist on Supabase
@@ -2133,16 +2145,8 @@ function sanitizeRowPayload(tableName: string, action: string, rawData: any, rec
     tableName === 'cash_closures' ||
     'updated_at' in payload
   ) {
+    // Timestampe le payload poussé sans altérer SQLite tant que le Cloud n'a pas confirmé
     payload.updated_at = nowIso
-    try {
-      if (payload.id) {
-        db.prepare(`UPDATE ${tableName} SET updated_at = ? WHERE id = ?`).run(nowIso, payload.id)
-      } else if (tableName === 'settings' && payload.key) {
-        db.prepare(`UPDATE settings SET updated_at = ? WHERE key = ?`).run(nowIso, payload.key)
-      }
-    } catch {
-      // Harmless if table/column does not exist in local schema
-    }
   }
 
   // Convert boolean fields
@@ -2412,7 +2416,7 @@ async function pushLocalChanges() {
         const uniqueIds = Array.from(new Set(rIds))
         const { data: rows } = await supabase
           .from(tName)
-          .select('id, updated_at, deleted, receipt_number, print_count, last_printed_at, last_printed_by')
+          .select(getRemoteSyncMetaColumns(tName))
           .in('id', uniqueIds)
         if (rows) {
           for (const r of rows) {
@@ -2446,7 +2450,8 @@ async function pushLocalChanges() {
           rawData = {}
         }
 
-        payload = sanitizeRowPayload(item.table_name, item.action, rawData, item.record_id)
+        const sanitizeMeta: { originalUpdatedAt?: string } = {}
+        payload = sanitizeRowPayload(item.table_name, item.action, rawData, item.record_id, sanitizeMeta)
 
         // Skip workstation-specific local settings from cloud push
         if (item.table_name === 'settings' && LOCAL_ONLY_SETTINGS.has(payload.key || item.record_id)) {
@@ -2480,7 +2485,7 @@ async function pushLocalChanges() {
               if (remoteRow === undefined) {
                 const { data: singleRow } = await supabase
                   .from(item.table_name)
-                  .select('updated_at, deleted, receipt_number, print_count, last_printed_at, last_printed_by')
+                  .select(getRemoteSyncMetaColumns(item.table_name))
                   .eq('id', item.record_id)
                   .maybeSingle()
                 remoteRow = singleRow
@@ -2504,21 +2509,56 @@ async function pushLocalChanges() {
                   }
                 }
 
-                // 3. Anti-Regression: If remote record is strictly newer than local payload (1s tolerance buffer)
+                // 3. Anti-Regression vérifiée sur l'horodatage réel AVANT stamp nowIso
                 if (remoteRow.updated_at) {
                   const remoteDate = new Date(remoteRow.updated_at).getTime()
-                  const localDate = new Date(payload.updated_at || item.created_at || '1970-01-01').getTime()
+                  const localDate = new Date(sanitizeMeta.originalUpdatedAt || item.created_at || '1970-01-01').getTime()
                   if (remoteDate > localDate + 1000) {
-                    console.warn(
-                      `[Anti-Regression LWW] Refusing to push older local record for ${item.table_name}:${item.record_id}. ` +
-                      `Cloud (${remoteRow.updated_at}) is newer than Local (${payload.updated_at || item.created_at}).`
-                    )
-                    db.prepare("UPDATE sync_queue SET status = 'synced', synced_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?").run(item.id)
-                    try {
-                      db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`).run(item.record_id)
-                    } catch {}
-                    processedCount++
-                    continue
+                    const { data: fullRemote } = await supabase
+                      .from(item.table_name)
+                      .select('*')
+                      .eq('id', item.record_id)
+                      .maybeSingle()
+                    const localRow = db.prepare(`SELECT * FROM ${item.table_name} WHERE id = ?`).get(item.record_id) as Record<string, any> | undefined
+                    if (fullRemote && localRow) {
+                      const diffs = computeRowFieldDiffs(item.table_name, localRow, fullRemote)
+                      if (diffs.length === 0) {
+                        db.prepare("UPDATE sync_queue SET status = 'synced', synced_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?").run(item.id)
+                        db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`).run(item.record_id)
+                        processedCount++
+                        continue
+                      }
+                      const colNames = new Set(
+                        (db.prepare(`PRAGMA table_info(${item.table_name})`).all() as Array<{ name: string }>).map((c) => c.name)
+                      )
+                      const remoteConverted: Record<string, any> = { ...fullRemote }
+                      for (const k of Object.keys(remoteConverted)) {
+                        if (typeof remoteConverted[k] === 'boolean') remoteConverted[k] = remoteConverted[k] ? 1 : 0
+                        else if (typeof remoteConverted[k] === 'object' && remoteConverted[k] !== null) remoteConverted[k] = JSON.stringify(remoteConverted[k])
+                      }
+                      const mergeRes = mergeRecordFields(item.table_name, localRow, remoteConverted, [item], colNames)
+                      if (mergeRes.hasConflict) {
+                        db.prepare(
+                          `UPDATE sync_queue SET status = 'quarantined', error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+                        ).run(
+                          `Conflit multi-postes sur ${diffs.map((d) => d.field).join(', ')} (Cloud plus récent) : arbitrer dans Divergences Local ↔ Cloud`,
+                          item.id
+                        )
+                        processedCount++
+                        continue
+                      }
+                      const upCols = Object.keys(mergeRes.mergedRecord).filter((k) => colNames.has(k) && k !== 'id' && k !== 'sync_status')
+                      const setClause = upCols.map((c) => `${c} = ?`).join(', ')
+                      const upVals = upCols.map((c) => mergeRes.mergedRecord[c])
+                      db.prepare(`UPDATE ${item.table_name} SET ${setClause} WHERE id = ?`).run(...upVals, item.record_id)
+                      if (Object.keys(mergeRes.stillPendingFields).length === 0) {
+                        db.prepare("UPDATE sync_queue SET status = 'synced', synced_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?").run(item.id)
+                        db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`).run(item.record_id)
+                        processedCount++
+                        continue
+                      }
+                      payload = sanitizeRowPayload(item.table_name, item.action, mergeRes.mergedRecord, item.record_id)
+                    }
                   }
                 }
               }
@@ -2597,7 +2637,7 @@ async function pushLocalChanges() {
           if (error) throw error
         }
 
-        // Mark as synced
+        // Mark as synced and persist the confirmed cloud timestamp locally
         db.prepare(
           `UPDATE sync_queue
            SET status = 'synced', synced_at = CURRENT_TIMESTAMP, error_message = NULL
@@ -2605,9 +2645,16 @@ async function pushLocalChanges() {
         ).run(item.id)
 
         try {
-          db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`).run(
-            item.record_id
-          )
+          if (payload?.updated_at && item.action !== 'delete') {
+            db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced', updated_at = ? WHERE id = ?`).run(
+              payload.updated_at,
+              item.record_id
+            )
+          } else {
+            db.prepare(`UPDATE ${item.table_name} SET sync_status = 'synced' WHERE id = ?`).run(
+              item.record_id
+            )
+          }
         } catch {
           // Some tables like settings have key as PK
         }
@@ -3220,13 +3267,17 @@ async function pullRemoteChanges(forceFullSync: boolean = false) {
         }
         return out
       }
-      const [delStudents, delPayments, delCash, delUsers, delSubjects] = await Promise.all([
-        fetchAllDeleted('students'),
-        fetchAllDeleted('student_payments'),
-        fetchAllDeleted('cash_journal'),
-        fetchAllDeleted('users'),
-        fetchAllDeleted('subjects')
-      ])
+      const [delStudents, delPayments, delCash, delFees, delEventPayments, delPersonnel, delUsers, delSubjects] =
+        await Promise.all([
+          fetchAllDeleted('students'),
+          fetchAllDeleted('student_payments'),
+          fetchAllDeleted('cash_journal'),
+          fetchAllDeleted('student_fees'),
+          fetchAllDeleted('event_payments'),
+          fetchAllDeleted('personnel'),
+          fetchAllDeleted('users'),
+          fetchAllDeleted('subjects')
+        ])
 
       const applyTombstonesTx = db.transaction(() => {
         const alignTableTombstones = (tbl: string, records: any[]) => {
@@ -3268,6 +3319,9 @@ async function pullRemoteChanges(forceFullSync: boolean = false) {
         alignTableTombstones('students', delStudents)
         alignTableTombstones('student_payments', delPayments)
         alignTableTombstones('cash_journal', delCash)
+        alignTableTombstones('student_fees', delFees)
+        alignTableTombstones('event_payments', delEventPayments)
+        alignTableTombstones('personnel', delPersonnel)
         alignTableTombstones('users', delUsers)
         alignTableTombstones('subjects', delSubjects)
       })
@@ -3396,14 +3450,21 @@ async function pullRemoteChanges(forceFullSync: boolean = false) {
                 continue
               }
 
-              // Remote deletion confirmed: apply deleted = 1 and clear stale unpushed updates
+              // Remote deletion confirmed (sans effacer d'éléments déjà isolés en quarantaine/failed)
+              const hasBlocked = db
+                .prepare(
+                  `SELECT 1 FROM sync_queue WHERE table_name = ? AND record_id = ? AND status IN ('quarantined', 'failed') AND action != 'delete'`
+                )
+                .get(table, record.id)
+              if (hasBlocked) continue
+
               db.prepare(
                 `UPDATE ${table} SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ?`
               ).run(recordToSave.updated_at, record.id)
 
               try {
                 db.prepare(
-                  `DELETE FROM sync_queue WHERE table_name = ? AND record_id = ? AND action != 'delete'`
+                  `DELETE FROM sync_queue WHERE table_name = ? AND record_id = ? AND action != 'delete' AND status IN ('pending', 'error')`
                 ).run(table, record.id)
               } catch {
                 // Table might not be in sync_queue
@@ -3597,7 +3658,24 @@ async function pullRemoteChanges(forceFullSync: boolean = false) {
                   Boolean(recordToSave.departure_date) &&
                   !local?.departure_date
 
-                if (localDate <= cloudDate || forceFullSync || hasNewerPrint || hasNewerDeparture) {
+                const localTs = localDate.getTime()
+                const cloudTs = cloudDate.getTime()
+                const localStrictlyNewer = localTs > cloudTs + 1000 && !hasNewerPrint && !hasNewerDeparture
+                let allowApplyRemote =
+                  !localStrictlyNewer && (localTs <= cloudTs || forceFullSync || hasNewerPrint || hasNewerDeparture)
+                if (forceFullSync && localStrictlyNewer) {
+                  // Règle A2 : comparer champ par champ ; ne jamais écraser silencieusement une divergence locale plus récente
+                  const diffs = computeRowFieldDiffs(table, local, recordToSave)
+                  if (diffs.length === 0) {
+                    allowApplyRemote = true
+                  } else {
+                    console.warn(
+                      `[Pull Sync] Divergence préservée (local plus récent) sur ${table}:${record.id} (${diffs.map((d) => d.field).join(', ')})`
+                    )
+                  }
+                }
+
+                if (allowApplyRemote) {
                   // Un élève supprimé dans le cloud mais ayant encore des paiements actifs locaux
                   // ne doit pas être tombstoné silencieusement : divergence à réconcilier cas par cas.
                   if (

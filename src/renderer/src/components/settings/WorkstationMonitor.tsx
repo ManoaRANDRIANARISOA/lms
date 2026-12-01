@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { confirmDialog } from '@/components/shared/ConfirmDialog'
+import { ForensicAuditPanel } from './ForensicAuditPanel'
 
 export interface TelemetryReportItem {
   id: number
@@ -70,6 +71,7 @@ export const WorkstationMonitor: React.FC = () => {
   const [isClearingCloud, setIsClearingCloud] = useState(false)
   const [quarantineCount, setQuarantineCount] = useState<number>(0)
   const [isReconcilingGlobal, setIsReconcilingGlobal] = useState(false)
+  const [showForensicPanel, setShowForensicPanel] = useState(false)
 
   const handleTriggerGlobalReconciliation = async () => {
     setIsReconcilingGlobal(true)
@@ -389,6 +391,21 @@ export const WorkstationMonitor: React.FC = () => {
             >
               <Zap className={`w-3.5 h-3.5 ${isReconcilingGlobal ? 'animate-spin text-emerald-600' : 'text-emerald-600'}`} />
               <span>{isReconcilingGlobal ? 'Convergence...' : '⚡ Convergence Multi-Postes'}</span>
+            </Button>
+
+            <Button
+              size="sm"
+              variant={showForensicPanel ? 'default' : 'outline'}
+              onClick={() => setShowForensicPanel((v) => !v)}
+              className={`h-7 text-xs gap-1.5 font-medium ${
+                showForensicPanel
+                  ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                  : 'border-indigo-300 text-indigo-700 bg-indigo-50 hover:bg-indigo-100'
+              }`}
+              title="Recueil forensique complet (champ par champ PC vs Cloud + PASCOMA) remonté sur Supabase pour tous les PC"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Audit Forensique Multi-Postes</span>
             </Button>
 
             <Button
@@ -713,6 +730,7 @@ export const WorkstationMonitor: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <ForensicAuditPanel visible={showForensicPanel} />
       </div>
 
       {/* Workstation Filters & Limit Controls */}

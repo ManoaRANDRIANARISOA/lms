@@ -78,7 +78,8 @@ const categoryMeta: Record<string, { label: string; guidance: string; order: num
   event_payment_blocked: { label: 'Participations événement bloquées', guidance: "Collision d'UUID inter-postes : le Cloud détient déjà la participation canonique. Cas sûr (cumul cloud ≥ local) adoptable sans perte ; cumul local supérieur → arbitrage. L'argent encaissé reste tracé dans la caisse.", order: 16 },
   wrong_school_year: { label: 'Paiements sur année scolaire / mois décalé', guidance: "Paiements encaissés mais enregistrés sur une mauvaise année scolaire (ex. 2027-2028 au lieu de 2026-2027), empêchant les mois d'apparaître cochés. Réaligner sur l'année active ou conserver si paiement anticipé volontaire.", order: 17 },
   student_duplicate_candidate: { label: "Doublons d'élèves potentiels", guidance: "Fiches actives portant le même nom (ou même date de naissance et classe). Fusionner si c'est le même élève, ou laisser séparés s'il s'agit d'homonymes / jumeaux.", order: 18 },
-  pascoma_reconciliation: { label: 'Vérification liste physique PASCOMA (2026-2027)', guidance: "Élèves inscrits avant le 15/09/2026 non retrouvés exactement sur la liste officielle PASCOMA. Vérifier leurs paiements récents et l'orthographe proche : marquer « Quitté » s'ils sont partis, ou « Confirmer présent » s'ils fréquentent toujours l'école.", order: 19 }
+  pascoma_reconciliation: { label: 'Vérification liste physique PASCOMA (2026-2027)', guidance: "Élèves inscrits avant le 15/09/2026 non retrouvés exactement sur la liste officielle PASCOMA. Vérifier leurs paiements récents et l'orthographe proche : marquer « Quitté » s'ils sont partis, ou « Confirmer présent » s'ils fréquentent toujours l'école.", order: 19 },
+  field_divergence: { label: 'Divergences de champs Local ↔ Cloud', guidance: "Lignes existantes des deux côtés mais dont certaines valeurs (montant, classe, date départ, etc.) diffèrent même si sync_status = synced. Aucun écrasement automatique : choisir explicitement la version à garder.", order: 2 }
 }
 const catOrder = (c: string): number => categoryMeta[c]?.order ?? 99
 
@@ -96,7 +97,8 @@ const MONEY_MODIFYING_ACTIONS = new Set([
   'resolve_abnormal_amount',
   'resolve_orphan_fee',
   'resolve_duplicate_fee',
-  'resolve_subscription_incoherence'
+  'resolve_subscription_incoherence',
+  'resolve_field_divergence'
 ])
 
 const getStudentIdForFinding = (f: Finding): string =>
@@ -1994,15 +1996,87 @@ export const DataConsistencyAssistant: React.FC = () => {
                             }}
                             className="text-xs h-7 bg-amber-600 hover:bg-amber-700 text-white"
                           >
-                            <UserCheck className="w-3.5 h-3.5 mr-1" /> Marquer Quitté ({ev.suggestedDepartureDate})
-                          </Button>
+                              <UserCheck className="w-3.5 h-3.5 mr-1" /> Marquer Quitté ({ev.suggestedDepartureDate})
+                            </Button>
+                          </div>
                         </div>
-                      </div>
-                    )
-                  })()}
-                </div>
-                )}
-                </React.Fragment>
+                      )
+                    })()}
+
+                    {/* Divergences de champs Local ↔ Cloud */}
+                    {f.action === 'resolve_field_divergence' && (() => {
+                      const ev = (f.evidence || {}) as Record<string, any>
+                      const diffs: Array<{ field: string; fieldLabel: string; localVal: unknown; cloudVal: unknown }> = ev.diffs || []
+                      return (
+                        <div className="space-y-2 pt-1">
+                          <div className="overflow-x-auto border border-gray-200 rounded bg-white">
+                            <table className="w-full text-[11px] text-left">
+                              <thead className="bg-gray-50 border-b text-gray-600">
+                                <tr>
+                                  <th className="px-2 py-1">Champ</th>
+                                  <th className="px-2 py-1 text-indigo-800">Valeur sur ce PC</th>
+                                  <th className="px-2 py-1 text-emerald-800">Valeur sur Supabase</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y">
+                                {diffs.map((d) => (
+                                  <tr key={d.field}>
+                                    <td className="px-2 py-1 font-medium text-gray-800">{d.fieldLabel || d.field}</td>
+                                    <td className="px-2 py-1 font-mono text-indigo-900 bg-indigo-50/40">
+                                      {d.localVal === null || d.localVal === undefined || d.localVal === '' ? '—' : String(d.localVal)}
+                                    </td>
+                                    <td className="px-2 py-1 font-mono text-emerald-900 bg-emerald-50/40">
+                                      {d.cloudVal === null || d.cloudVal === undefined || d.cloudVal === '' ? '—' : String(d.cloudVal)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          <div className="text-[10px] text-gray-500 flex flex-wrap gap-3">
+                            <span>Statut local : <b>{ev.syncStatus || '?'}</b></span>
+                            {ev.localUpdatedAt ? <span>Modif PC : {String(ev.localUpdatedAt).slice(0, 19)}</span> : null}
+                            {ev.cloudUpdatedAt ? <span>Modif Cloud : {String(ev.cloudUpdatedAt).slice(0, 19)}</span> : null}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              size="sm"
+                              disabled={processingId === f.id}
+                              onClick={() =>
+                                apply(
+                                  f,
+                                  'resolve_field_divergence',
+                                  { ...f.params, decision: 'keep_local' },
+                                  'Version de ce PC conservée et envoyée vers Supabase.'
+                                )
+                              }
+                              className="text-xs h-7 bg-indigo-600 hover:bg-indigo-700 text-white"
+                            >
+                              Conserver ce PC → envoyer vers Supabase
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={processingId === f.id}
+                              onClick={() =>
+                                apply(
+                                  f,
+                                  'resolve_field_divergence',
+                                  { ...f.params, decision: 'apply_cloud' },
+                                  'Version Supabase appliquée localement.'
+                                )
+                              }
+                              className="text-xs h-7 text-emerald-700 border-emerald-300 hover:bg-emerald-50"
+                            >
+                              Appliquer la version Supabase ici
+                            </Button>
+                          </div>
+                        </div>
+                      )
+                    })()}
+                  </div>
+                  )}
+                  </React.Fragment>
               )
             })}
           </div>

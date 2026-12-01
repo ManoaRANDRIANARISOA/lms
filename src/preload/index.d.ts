@@ -1096,6 +1096,24 @@ interface APIType {
       command: string,
       params?: any
     ) => Promise<{ success: boolean; error?: string }>
+    runForensicAudit: () => Promise<{
+      success: boolean
+      report?: any
+      uploaded?: boolean
+      uploadError?: string
+      error?: string
+    }>
+    fetchForensicAudits: () => Promise<{
+      success: boolean
+      audits?: any[]
+      error?: string
+    }>
+    exportForensicAudit: (payload: { format: 'html' | 'json'; audits: any[] }) => Promise<{
+      success: boolean
+      canceled?: boolean
+      filePath?: string
+      error?: string
+    }>
     reportError: (context: string, message: string, details?: any) => Promise<boolean>
     clearStationErrors: () => Promise<{ success: boolean; error?: string }>
   }

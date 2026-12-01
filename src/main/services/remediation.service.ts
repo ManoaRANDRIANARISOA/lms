@@ -28,6 +28,7 @@ import { CashJournalRepository } from '../database/repositories/cashjournal.repo
 import { PaymentRepository } from '../database/repositories/payment.repository'
 import { getCurrentUser } from '../auth/auth.service'
 import { PASCOMA_27_STUDENTS } from '../data/pascoma_27'
+import { computeRowFieldDiffs, FIELD_LABEL_FR } from './field-comparator'
 
 export interface RemediationFinding {
   id: string
@@ -185,29 +186,25 @@ function normClassCompact(c: string | null | undefined): string {
   return map[s] || s
 }
 
-/** Fetch paginated cloud id/deleted/updated_at set for a table (read-only). */
-async function fetchCloudIdSet(
-  table: string
-): Promise<Map<string, { deleted: boolean; updated_at: string }>> {
-  const map = new Map<string, { deleted: boolean; updated_at: string }>()
+/** Fetch paginated full cloud rows for a table (read-only). */
+async function fetchCloudFullRows(table: string): Promise<Array<Record<string, any>>> {
+  const out: Array<Record<string, any>> = []
   const pageSize = 1000
   let from = 0
   for (;;) {
     const { data, error } = await supabase
       .from(table)
-      .select('id, deleted, updated_at')
+      .select('*')
       .order('id', { ascending: true })
       .range(from, from + pageSize - 1)
     if (error) throw new Error(`${table}: ${error.message}`)
-    const rows = (data || []) as Array<{ id: string; deleted: boolean; updated_at: string }>
-    for (const r of rows) {
-      map.set(r.id, { deleted: !!r.deleted, updated_at: r.updated_at || '' })
-    }
+    const rows = (data || []) as Array<Record<string, any>>
+    out.push(...rows)
     if (rows.length < pageSize) break
     from += pageSize
     if (from > 200000) break // garde-fou
   }
-  return map
+  return out
 }
 
 /** Fetch cloud active event participations keyed by `event_id|student_id` (read-only). */
@@ -625,37 +622,98 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     console.warn('[Remediation] audit signal scan failed:', e)
   }
 
-  // --- D. Parité Cloud ↔ local (captifs, manquants, tombstones inversées) ---
+  // --- D. Parité Cloud ↔ local + Divergences de champs (sans se fier à sync_status) ---
   let cloudAvailable = false
   try {
     const tables = ['students', 'student_payments', 'cash_journal', 'student_fees'] as const
-    const cloudSets: Record<string, Map<string, { deleted: boolean; updated_at: string }>> = {}
-    for (const t of tables) {
-      cloudSets[t] = await fetchCloudIdSet(t)
+    const fetchedTables = await Promise.all(tables.map((t) => fetchCloudFullRows(t)))
+    const cloudByTable: Record<string, Map<string, Record<string, any>>> = {}
+    const tableLabels: Record<string, string> = {
+      students: 'Élève',
+      student_payments: 'Paiement',
+      cash_journal: 'Journal caisse',
+      student_fees: 'Fiche de frais'
     }
+    tables.forEach((t, idx) => {
+      const m = new Map<string, Record<string, any>>()
+      for (const r of fetchedTables[idx]) m.set(String(r.id), r)
+      cloudByTable[t] = m
+    })
     cloudAvailable = true
+
+    const stNamesMap = new Map<string, string>()
+    for (const sr of db.prepare('SELECT id, first_name, last_name FROM students').all() as Array<any>) {
+      stNamesMap.set(String(sr.id), `${sr.last_name || ''} ${sr.first_name || ''}`.trim())
+    }
 
     let captiveCount = 0
     let missingCount = 0
     let cloudDeletedLocalActive = 0
     const reverseTombstones: Array<{ table: string; id: string }> = []
+    const divergenceList: Array<{
+      table: string
+      tableLabel: string
+      id: string
+      label: string
+      studentId: string
+      syncStatus: string
+      localUpdatedAt: string
+      cloudUpdatedAt: string
+      diffs: Array<{ field: string; fieldLabel: string; localVal: unknown; cloudVal: unknown }>
+    }> = []
 
     for (const t of tables) {
-      const cloud = cloudSets[t]
-      const localRows = db
-        .prepare(`SELECT id, deleted, sync_status FROM ${t}`)
-        .all() as Array<{ id: string; deleted: number; sync_status: string }>
-      const localIds = new Set(localRows.map((r) => r.id))
+      const cloud = cloudByTable[t]
+      const localRows = db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, any>>
+      const localIds = new Set(localRows.map((r) => String(r.id)))
 
       for (const r of localRows) {
-        const remote = cloud.get(r.id)
+        const rid = String(r.id)
+        const remote = cloud.get(rid)
+        const lDel = r.deleted === 1 || r.deleted === true
         if (!remote) {
-          // Présent en local, absent du Cloud
-          if (r.deleted === 0 && r.sync_status === 'synced') captiveCount++
+          if (!lDel && String(r.sync_status || '') === 'synced') captiveCount++
         } else {
-          if (remote.deleted && r.deleted === 0) cloudDeletedLocalActive++
-          if (!remote.deleted && r.deleted === 1 && r.sync_status === 'synced') {
-            reverseTombstones.push({ table: t, id: r.id })
+          const rDel = !!remote.deleted
+          if (rDel && !lDel) cloudDeletedLocalActive++
+          if (!rDel && lDel && String(r.sync_status || '') === 'synced') {
+            reverseTombstones.push({ table: t, id: rid })
+          }
+          if (!rDel && !lDel) {
+            const diffs = computeRowFieldDiffs(t, r, remote)
+            if (diffs.length > 0) {
+              let label = rid.slice(0, 12)
+              let sid = ''
+              if (t === 'students') {
+                sid = rid
+                label = `${r.last_name || ''} ${r.first_name || ''}`.trim() || label
+              } else if (t === 'student_payments') {
+                sid = String(r.student_id || '')
+                label = `${stNamesMap.get(sid) || 'Élève'} — ${r.payment_type || ''} ${Number(r.amount || 0).toLocaleString('fr-FR')} Ar (${r.receipt_number || 'sans reçu'})`
+              } else if (t === 'cash_journal') {
+                sid = String(r.related_student_id || '')
+                label = `${r.receipt_number || r.category || 'Caisse'} — ${Number(r.amount || 0).toLocaleString('fr-FR')} Ar`
+              } else if (t === 'student_fees') {
+                sid = String(r.student_id || '')
+                label = `${stNamesMap.get(sid) || 'Élève'} — Frais ${String(r.school_year || '').replace(/['"]/g, '')}`
+              }
+              divergenceList.push({
+                table: t,
+                tableLabel: tableLabels[t] || t,
+                id: rid,
+                label,
+                studentId: sid,
+                syncStatus: String(r.sync_status || '?'),
+                localUpdatedAt: String(r.updated_at || ''),
+                cloudUpdatedAt: String(remote.updated_at || ''),
+                diffs: diffs.map((d) => ({
+                  field: d.field,
+                  fieldLabel: FIELD_LABEL_FR[d.field] || d.field,
+                  localVal: d.localVal,
+                  cloudVal: d.cloudVal
+                }))
+              })
+            }
           }
         }
       }
@@ -693,6 +751,27 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
         params: { table: rt.table, recordId: rt.id },
         affectedCount: 1,
         evidence: { table: rt.table, recordId: rt.id }
+      })
+    }
+
+    for (const dv of divergenceList.slice(0, 120)) {
+      findings.push({
+        id: `field_divergence:${dv.table}:${dv.id}`,
+        category: 'field_divergence',
+        classification: 'decision',
+        severity: dv.table === 'student_payments' || dv.table === 'cash_journal' ? 'high' : 'medium',
+        title: `Divergence de champs (${dv.tableLabel}) — ${dv.label}`,
+        detail: `${dv.diffs.length} champ(s) diffèrent entre ce PC (sync_status=${dv.syncStatus}) et Supabase : ${dv.diffs
+          .map((d) => `${d.fieldLabel} (${String(d.localVal ?? 'vide')} vs ${String(d.cloudVal ?? 'vide')})`)
+          .join(' • ')}.`,
+        recommendation: `Comparer les deux valeurs et choisir explicitement : soit « Garder ce PC et envoyer vers Supabase », soit « Appliquer la version Supabase ». Aucun écrasement automatique.`,
+        action: 'resolve_field_divergence',
+        params: { table: dv.table, recordId: dv.id },
+        affectedCount: 1,
+        evidence: {
+          ...dv,
+          totalDivergenceCount: divergenceList.length
+        }
       })
     }
   } catch (e) {
@@ -3472,6 +3551,64 @@ export async function applyRemediation(
           return { success: true, message: `${st.last_name} ${st.first_name} marqué(e) Quitté(e) (${depDate}) et synchronisé(e) sur tous les postes.` }
         }
         return { success: false, error: 'Décision attendue : mark_departed ou confirm_present.' }
+      }
+
+      // --- Divergence de champs Local ↔ Cloud : arbitrage humain explicite sans écrasement ---
+      case 'resolve_field_divergence': {
+        const table = String(params.table || '')
+        const recordId = String(params.recordId || '')
+        const decision = String(params.decision || '')
+        const allowed = ['students', 'student_fees', 'student_payments', 'cash_journal', 'event_payments']
+        if (!allowed.includes(table) || !recordId) {
+          return { success: false, error: 'Table ou enregistrement invalide.' }
+        }
+        if (decision === 'keep_local') {
+          const localRow = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(recordId) as Record<string, any> | undefined
+          if (!localRow) return { success: false, error: 'Enregistrement local introuvable.' }
+          if ((table === 'student_payments' || table === 'cash_journal') && localRow.payment_date) {
+            const lock = CashJournalRepository.closureLockForDate(localRow.payment_date, localRow.receipt_number)
+            if (!bypassZ && lock.locked) {
+              return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+            }
+          }
+          db.prepare(`UPDATE ${table} SET sync_status = 'pending', updated_at = ? WHERE id = ?`).run(nowIso, recordId)
+          const updated = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(recordId) as Record<string, any>
+          addToSyncQueue(table, recordId, 'update', updated)
+          trace(`remediation:divergence_keep_local:${table}:${recordId}`, null, { keptLocalAt: nowIso }, user)
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after keep_local divergence:', e))
+          return { success: true, message: 'Version locale marquée prioritaire et en cours d’envoi vers Supabase.' }
+        }
+        if (decision === 'apply_cloud') {
+          const { data, error } = await supabase.from(table).select('*').eq('id', recordId).maybeSingle()
+          if (error || !data) return { success: false, error: 'Version Supabase introuvable.' }
+          const oldLocal = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(recordId) as Record<string, any> | undefined
+          if ((table === 'student_payments' || table === 'cash_journal') && oldLocal?.payment_date) {
+            const lock = CashJournalRepository.closureLockForDate(oldLocal.payment_date, oldLocal.receipt_number)
+            if (!bypassZ && lock.locked) {
+              return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+            }
+          }
+          const colNames = new Set(
+            (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name)
+          )
+          const rec: Record<string, unknown> = {}
+          for (const k of Object.keys(data)) {
+            if (k === 'search_text' || !colNames.has(k)) continue
+            const v = (data as Record<string, unknown>)[k]
+            rec[k] = typeof v === 'boolean' ? (v ? 1 : 0) : typeof v === 'object' && v !== null ? JSON.stringify(v) : v
+          }
+          rec.sync_status = 'synced'
+          if (colNames.has('last_synced_at')) rec.last_synced_at = nowIso
+          const cols = Object.keys(rec)
+          const placeholders = cols.map(() => '?').join(', ')
+          db.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`).run(
+            ...cols.map((k) => rec[k])
+          )
+          db.prepare(`DELETE FROM sync_queue WHERE table_name = ? AND record_id = ? AND status IN ('pending','error','failed','quarantined')`).run(table, recordId)
+          trace(`remediation:divergence_apply_cloud:${table}:${recordId}`, oldLocal || null, rec, user)
+          return { success: true, message: 'Version Supabase appliquée proprement sur ce poste.' }
+        }
+        return { success: false, error: 'Décision attendue : keep_local ou apply_cloud.' }
       }
 
       // --- Simple marquage consulté (aucune modification de donnée) ---
