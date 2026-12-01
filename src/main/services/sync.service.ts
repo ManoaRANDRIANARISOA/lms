@@ -1037,14 +1037,14 @@ export function mergeStudentRecordsSafe(
   const nowIso = new Date().toISOString()
   const tombstone = (table: string, id: string): void => {
     db.prepare(
-      `UPDATE ${table} SET deleted = 1, updated_at = CURRENT_TIMESTAMP, sync_status = 'pending' WHERE id = ?`
-    ).run(id)
-    addToSyncQueue(table, id, 'delete', { id, deleted: true })
+      `UPDATE ${table} SET deleted = 1, updated_at = ?, sync_status = 'pending' WHERE id = ?`
+    ).run(nowIso, id)
+    addToSyncQueue(table, id, 'delete', { id, deleted: true, updated_at: nowIso })
   }
   const moveRow = (table: string, row: any, fkCol: string): void => {
     db.prepare(
-      `UPDATE ${table} SET ${fkCol} = ?, updated_at = CURRENT_TIMESTAMP, sync_status = 'pending' WHERE id = ?`
-    ).run(newId, row.id)
+      `UPDATE ${table} SET ${fkCol} = ?, updated_at = ?, sync_status = 'pending' WHERE id = ?`
+    ).run(newId, nowIso, row.id)
     addToSyncQueue(table, row.id, 'update', { ...row, [fkCol]: newId, updated_at: nowIso })
   }
 
@@ -1053,13 +1053,16 @@ export function mergeStudentRecordsSafe(
     .prepare('SELECT * FROM student_payments WHERE student_id = ? AND deleted = 0')
     .all(oldId) as any[]
   for (const p of oldPayments) {
+    // Compare aussi la description/libellé pour éviter de fusionner 2 articles d'uniforme distincts au même prix le même jour
     const twin = db
       .prepare(
         `SELECT id FROM student_payments
          WHERE student_id = ? AND deleted = 0 AND payment_type = ? AND amount = ?
-           AND payment_date = ? AND COALESCE(month, '') = COALESCE(? , '') AND id != ?`
+           AND payment_date = ? AND COALESCE(month, '') = COALESCE(?, '')
+           AND COALESCE(LOWER(TRIM(description)), '') = COALESCE(LOWER(TRIM(?)), '')
+           AND id != ?`
       )
-      .get(newId, p.payment_type, p.amount, p.payment_date, p.month, p.id) as any
+      .get(newId, p.payment_type, p.amount, p.payment_date, p.month, p.description || '', p.id) as any
     const mirrors = db
       .prepare('SELECT * FROM cash_journal WHERE related_payment_id = ? AND deleted = 0')
       .all(p.id) as any[]
@@ -1180,9 +1183,9 @@ export function mergeStudentRecordsSafe(
   // il ne reste plus de ligne oldId à tombstoner ni de file à purger.
   if (opts.tombstoneSource !== false) {
     db.prepare(
-      `UPDATE students SET deleted = 1, updated_at = CURRENT_TIMESTAMP, sync_status = 'pending' WHERE id = ?`
-    ).run(oldId)
-    addToSyncQueue('students', oldId, 'delete', { id: oldId, deleted: true })
+      `UPDATE students SET deleted = 1, updated_at = ?, sync_status = 'pending' WHERE id = ?`
+    ).run(nowIso, oldId)
+    addToSyncQueue('students', oldId, 'delete', { id: oldId, deleted: true, updated_at: nowIso })
     db.prepare(
       `DELETE FROM sync_queue WHERE table_name = 'students' AND record_id = ? AND action != 'delete' AND status IN ('pending', 'error')`
     ).run(oldId)
@@ -1271,6 +1274,8 @@ export async function runDeepConvergence(): Promise<{
     studentsDeleted: number
     paymentsDeleted: number
     cashDeleted: number
+    feesDeleted: number
+    feesImported: number
     usersDeleted: number
     studentsCreated: number
     subjectsAligned: number
@@ -1286,6 +1291,8 @@ export async function runDeepConvergence(): Promise<{
     studentsDeleted: 0,
     paymentsDeleted: 0,
     cashDeleted: 0,
+    feesDeleted: 0,
+    feesImported: 0,
     usersDeleted: 0,
     studentsCreated: 0,
     subjectsAligned: 0,
@@ -1300,22 +1307,42 @@ export async function runDeepConvergence(): Promise<{
     return { success: false, aligned: result, error: 'Supabase non configuré' }
   }
 
+  const fetchAllDeletedIds = async (tableName: string): Promise<Array<{ id: string; updated_at?: string }>> => {
+    const rows: Array<{ id: string; updated_at?: string }> = []
+    let page = 0
+    while (true) {
+      const from = page * 1000
+      const { data, error } = await supabase
+        .from(tableName)
+        .select('id, updated_at')
+        .eq('deleted', true)
+        .order('id', { ascending: true })
+        .range(from, from + 999)
+      if (error || !data || data.length === 0) break
+      rows.push(...data)
+      if (data.length < 1000) break
+      page++
+    }
+    return rows
+  }
+
   try {
     // 0. Compact local outbox queue first
     const compRes = compactSyncQueue()
     result.queueCompacted = compRes.deletedCount
 
-    // 1. Align deleted tombstones from Supabase
-    const [delStudentsRes, delPaymentsRes, delCashRes, delSubsRes, delUsersRes] = await Promise.all([
-      supabase.from('students').select('id, updated_at').eq('deleted', true),
-      supabase.from('student_payments').select('id, updated_at').eq('deleted', true),
-      supabase.from('cash_journal').select('id, updated_at').eq('deleted', true),
-      supabase.from('subjects').select('id, updated_at').eq('deleted', true),
-      supabase.from('users').select('id, updated_at').eq('deleted', true)
+    // 1. Align deleted tombstones from Supabase (paginé > 1000 lignes + student_fees inclus)
+    const [delStudents, delPayments, delCash, delFees, delSubs, delUsers] = await Promise.all([
+      fetchAllDeletedIds('students'),
+      fetchAllDeletedIds('student_payments'),
+      fetchAllDeletedIds('cash_journal'),
+      fetchAllDeletedIds('student_fees'),
+      fetchAllDeletedIds('subjects'),
+      fetchAllDeletedIds('users')
     ])
 
     const applyTombstones = db.transaction(() => {
-      for (const s of delStudentsRes.data || []) {
+      for (const s of delStudents) {
         const activeChildren = db
           .prepare('SELECT COUNT(*) as c FROM student_payments WHERE student_id = ? AND deleted = 0')
           .get(s.id) as { c: number }
@@ -1323,19 +1350,23 @@ export async function runDeepConvergence(): Promise<{
         const info = db.prepare("UPDATE students SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(s.updated_at || new Date().toISOString(), s.id)
         result.studentsDeleted += info.changes
       }
-      for (const p of delPaymentsRes.data || []) {
+      for (const p of delPayments) {
         const info = db.prepare("UPDATE student_payments SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(p.updated_at || new Date().toISOString(), p.id)
         result.paymentsDeleted += info.changes
       }
-      for (const cj of delCashRes.data || []) {
+      for (const cj of delCash) {
         const info = db.prepare("UPDATE cash_journal SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(cj.updated_at || new Date().toISOString(), cj.id)
         result.cashDeleted += info.changes
       }
-      for (const sub of delSubsRes.data || []) {
+      for (const f of delFees) {
+        const info = db.prepare("UPDATE student_fees SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(f.updated_at || new Date().toISOString(), f.id)
+        result.feesDeleted += info.changes
+      }
+      for (const sub of delSubs) {
         const info = db.prepare("UPDATE subjects SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(sub.updated_at || new Date().toISOString(), sub.id)
         result.subjectsAligned += info.changes
       }
-      for (const u of delUsersRes.data || []) {
+      for (const u of delUsers) {
         const info = db.prepare("UPDATE users SET deleted = 1, sync_status = 'synced', updated_at = ? WHERE id = ? AND deleted = 0").run(u.updated_at || new Date().toISOString(), u.id)
         result.usersDeleted += info.changes
       }
@@ -1570,6 +1601,45 @@ export async function runDeepConvergence(): Promise<{
       } else {
         cPage++
       }
+    }
+
+    // Deep Pull: Fetch missing active student_fees (deleted = false)
+    let fPage = 0
+    const fColsInfo = db.prepare('PRAGMA table_info(student_fees)').all() as any[]
+    const fColNames = new Set(fColsInfo.map((c) => c.name))
+    while (true) {
+      const from = fPage * 1000
+      const { data: remoteFees, error: fErr } = await supabase
+        .from('student_fees')
+        .select('*')
+        .eq('deleted', false)
+        .order('id', { ascending: true })
+        .range(from, from + 999)
+      if (fErr || !remoteFees || remoteFees.length === 0) break
+      const insertMissingFeesTx = db.transaction((fList: any[]) => {
+        for (const f of fList) {
+          const local = db.prepare('SELECT id FROM student_fees WHERE id = ?').get(f.id)
+          if (!local) {
+            const fToSave: any = { ...f, sync_status: 'synced', deleted: 0 }
+            for (const k of Object.keys(fToSave)) {
+              if (!fColNames.has(k)) {
+                delete fToSave[k]
+                continue
+              }
+              const v = fToSave[k]
+              if (typeof v === 'boolean') fToSave[k] = v ? 1 : 0
+              else if (typeof v === 'object' && v !== null) fToSave[k] = JSON.stringify(v)
+            }
+            const cols = Object.keys(fToSave)
+            const placeholders = cols.map(() => '?').join(', ')
+            const inf = db.prepare(`INSERT OR IGNORE INTO student_fees (${cols.join(', ')}) VALUES (${placeholders})`).run(...Object.values(fToSave))
+            result.feesImported += inf.changes
+          }
+        }
+      })
+      insertMissingFeesTx(remoteFees)
+      if (remoteFees.length < 1000) break
+      fPage++
     }
 
     // 2.8 Captive Outbox Healer: Discover genuine captive local records never received by Supabase (e.g. C3 unpushed records)
@@ -2134,6 +2204,22 @@ function sanitizeRowPayload(tableName: string, action: string, rawData: any, rec
   return supabasePayload
 }
 
+function deepMergeRemediationDecisions(local: any, remote: any): Record<string, any> {
+  const locObj = local && typeof local === 'object' && !Array.isArray(local) ? local : {}
+  const remObj = remote && typeof remote === 'object' && !Array.isArray(remote) ? remote : {}
+  const merged: Record<string, any> = { ...remObj }
+  for (const [k, v] of Object.entries(locObj)) {
+    if (!(k in merged)) {
+      merged[k] = v
+    } else {
+      const remTs = new Date((merged[k] as any)?.at || 0).getTime()
+      const locTs = new Date((v as any)?.at || 0).getTime()
+      if (locTs >= remTs) merged[k] = v
+    }
+  }
+  return merged
+}
+
 /**
  * Deep merge finance_prices to prevent wiping out custom bus routes or uniform items,
  * while respecting recency of manual price updates between workstations.
@@ -2449,22 +2535,25 @@ async function pushLocalChanges() {
               updated_at: payload.updated_at || new Date().toISOString()
             }
 
-            // Deep merge finance_prices before push to prevent overwriting cloud routes
-            if (settingPayload.key === 'finance_prices') {
+            // Deep merge finance_prices or remediation_decisions before push to prevent overwriting cloud decisions
+            if (settingPayload.key === 'finance_prices' || settingPayload.key === 'remediation_decisions') {
               try {
                 const { data: cloudSetting } = await supabase
                   .from('settings')
                   .select('value')
-                  .eq('key', 'finance_prices')
+                  .eq('key', settingPayload.key)
                   .maybeSingle()
                 if (cloudSetting?.value) {
                   const cloudVal = typeof cloudSetting.value === 'string' ? JSON.parse(cloudSetting.value) : cloudSetting.value
                   const localVal = typeof settingPayload.value === 'string' ? JSON.parse(settingPayload.value) : settingPayload.value
-                  const merged = deepMergeFinancePrices(localVal, cloudVal)
+                  const merged =
+                    settingPayload.key === 'finance_prices'
+                      ? deepMergeFinancePrices(localVal, cloudVal)
+                      : deepMergeRemediationDecisions(localVal, cloudVal)
                   settingPayload.value = JSON.stringify(merged)
                 }
               } catch (mergeErr) {
-                console.warn('Error merging finance_prices before push:', mergeErr)
+                console.warn(`Error merging ${settingPayload.key} before push:`, mergeErr)
               }
             }
 
@@ -3708,6 +3797,16 @@ async function pullRemoteChanges(forceFullSync: boolean = false) {
             const merged = deepMergeFinancePrices(localPricesVal, remotePricesVal, preferRemote)
             db.prepare(
               `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('finance_prices', ?, ?)`
+            ).run(JSON.stringify(merged), remoteRow.updated_at || new Date().toISOString())
+          } else if (remoteRow.key === 'remediation_decisions' && remoteRow.value) {
+            const localDecRow = db
+              .prepare("SELECT value FROM settings WHERE key = 'remediation_decisions'")
+              .get() as { value: string } | undefined
+            const remoteDecVal = typeof remoteRow.value === 'string' ? JSON.parse(remoteRow.value) : remoteRow.value
+            const localDecVal = localDecRow ? (typeof localDecRow.value === 'string' ? JSON.parse(localDecRow.value) : localDecRow.value) : {}
+            const merged = deepMergeRemediationDecisions(localDecVal, remoteDecVal)
+            db.prepare(
+              `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('remediation_decisions', ?, ?)`
             ).run(JSON.stringify(merged), remoteRow.updated_at || new Date().toISOString())
           } else if (remoteRow.key !== 'last_sync_time' && !LOCAL_ONLY_SETTINGS.has(remoteRow.key)) {
             const localRow = db

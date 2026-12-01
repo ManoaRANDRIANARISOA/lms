@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react'
-import { Routes, Route, useParams, useNavigate } from 'react-router-dom'
+import { Routes, Route, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuthStore } from '@/store/useAuthStore'
 import Sidebar from '@/components/layout/Sidebar'
 import ProtectedRoute from '@/components/shared/ProtectedRoute'
@@ -43,6 +43,7 @@ import AssistantPage from '@/pages/AssistantPage'
 function StudentDetailRoute(): React.JSX.Element | null {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const [isEditing, setIsEditing] = useState(false)
   const { currentStudent, currentFees, getStudent } = useStudentStore()
 
@@ -73,7 +74,12 @@ function StudentDetailRoute(): React.JSX.Element | null {
   return (
     <StudentDetail
       studentId={id}
-      onBack={() => navigate('/students')}
+      onBack={() => {
+        const from = searchParams.get('from')
+        if (from === 'assistant') navigate('/assistant')
+        else if (from === 'tracabilite') navigate('/finance/tracabilite')
+        else navigate('/students')
+      }}
       onEdit={() => setIsEditing(true)}
     />
   )
@@ -146,7 +152,7 @@ export default function MainLayout(): React.JSX.Element {
   return (
     <div className="flex h-screen bg-background text-foreground font-sans">
       <Sidebar />
-      <main className="flex-1 overflow-auto bg-background p-6">
+      <main id="main-scroll-container" className="flex-1 overflow-auto bg-background p-6">
         <div className="w-full h-full">
           <Routes>
             <Route path="/" element={<DashboardPage />} />

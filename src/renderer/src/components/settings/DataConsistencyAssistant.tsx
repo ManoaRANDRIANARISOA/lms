@@ -9,7 +9,7 @@
  * propagées par la synchronisation. Réservé à la Direction / Admin.
  */
 
-import React, { useCallback, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -74,12 +74,39 @@ const categoryMeta: Record<string, { label: string; guidance: string; order: num
   creator_identity: { label: 'Identités créateur dupliquées', guidance: 'Comptes désignant la même personne (cause racine des collisions). Normalisation via migration tracée, hors assistant.', order: 12 },
   duplicate_closure: { label: 'Clôtures dupliquées', guidance: 'Plusieurs clôtures même poste/jour/compte. Examiner dans le module Caisse.', order: 13 },
   missing_closure: { label: 'Journées sans clôture', guidance: 'Paiements sans clôture de caisse. Vérifier le processus journalier.', order: 14 },
-  audit_signal: { label: "Signaux d'audit", guidance: 'Mois décalé ou antidaté. Contrôler dans la Traçabilité.', order: 15 },
+  audit_signal: { label: "Signaux d'audit", guidance: 'Mois hors exercice ou antidatage récent (> 7 jours). Vérifier la fiche élève puis confirmer normal.', order: 15 },
   event_payment_blocked: { label: 'Participations événement bloquées', guidance: "Collision d'UUID inter-postes : le Cloud détient déjà la participation canonique. Cas sûr (cumul cloud ≥ local) adoptable sans perte ; cumul local supérieur → arbitrage. L'argent encaissé reste tracé dans la caisse.", order: 16 },
   wrong_school_year: { label: 'Paiements sur année scolaire / mois décalé', guidance: "Paiements encaissés mais enregistrés sur une mauvaise année scolaire (ex. 2027-2028 au lieu de 2026-2027), empêchant les mois d'apparaître cochés. Réaligner sur l'année active ou conserver si paiement anticipé volontaire.", order: 17 },
-  student_duplicate_candidate: { label: "Doublons d'élèves potentiels", guidance: "Fiches actives portant le même nom (ou même date de naissance et classe). Fusionner si c'est le même élève, ou laisser séparés s'il s'agit d'homonymes / jumeaux.", order: 18 }
+  student_duplicate_candidate: { label: "Doublons d'élèves potentiels", guidance: "Fiches actives portant le même nom (ou même date de naissance et classe). Fusionner si c'est le même élève, ou laisser séparés s'il s'agit d'homonymes / jumeaux.", order: 18 },
+  pascoma_reconciliation: { label: 'Vérification liste physique PASCOMA (2026-2027)', guidance: "Élèves inscrits avant le 15/09/2026 non retrouvés exactement sur la liste officielle PASCOMA. Vérifier leurs paiements récents et l'orthographe proche : marquer « Quitté » s'ils sont partis, ou « Confirmer présent » s'ils fréquentent toujours l'école.", order: 19 }
 }
 const catOrder = (c: string): number => categoryMeta[c]?.order ?? 99
+
+const MONEY_MODIFYING_ACTIONS = new Set([
+  'merge_to_twin',
+  'reassign_orphan_group',
+  'archive_orphan_group',
+  'realign_fee_single',
+  'resolve_receipt_collision',
+  'resolve_duplicate_candidate',
+  'resolve_orphan_journal',
+  'realign_payment_school_year',
+  'resolve_event_payment_aggregate',
+  'resolve_receipt_compliance',
+  'resolve_abnormal_amount',
+  'resolve_orphan_fee',
+  'resolve_duplicate_fee',
+  'resolve_subscription_incoherence'
+])
+
+const getStudentIdForFinding = (f: Finding): string =>
+  String(
+    f.params?.studentId ||
+      f.evidence?.studentId ||
+      f.evidence?.relatedStudentId ||
+      f.params?.suggestedKeepId ||
+      ''
+  ).trim()
 
 export const DataConsistencyAssistant: React.FC = () => {
   const user = useAuthStore((s) => s.user)
@@ -89,6 +116,14 @@ export const DataConsistencyAssistant: React.FC = () => {
   const [scanning, setScanning] = useState(false)
   const result = useAssistantStore((s) => s.result)
   const setResult = useAssistantStore((s) => s.setResult)
+  const bypassZ = useAssistantStore((s) => s.bypassZ)
+  const setBypassZ = useAssistantStore((s) => s.setBypassZ)
+  const collapsed = useAssistantStore((s) => s.collapsed)
+  const toggleCollapsed = useAssistantStore((s) => s.toggleCollapsed)
+  const filter = useAssistantStore((s) => s.filter)
+  const setFilter = useAssistantStore((s) => s.setFilter)
+  const savedScrollTop = useAssistantStore((s) => s.scrollTop)
+  const setSavedScrollTop = useAssistantStore((s) => s.setScrollTop)
   const [processingId, setProcessingId] = useState<string | null>(null)
   const [batchRunning, setBatchRunning] = useState(false)
 
@@ -99,15 +134,33 @@ export const DataConsistencyAssistant: React.FC = () => {
   const [archiveReason, setArchiveReason] = useState<Record<string, string>>({})
   const [dupChoice, setDupChoice] = useState<Record<string, string>>({})
   const [showHelp, setShowHelp] = useState(false)
-  const [filter, setFilter] = useState('')
   const [unifyRunning, setUnifyRunning] = useState(false)
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const [bypassZ, setBypassZ] = useState(false)
   const [epPreview, setEpPreview] = useState<Record<string, { safeCount: number; reviewCount: number; rows: Array<Record<string, any>> }>>({})
   const [subSelected, setSubSelected] = useState<Record<string, Record<string, boolean>>>({})
   const [subRouteChoice, setSubRouteChoice] = useState<Record<string, string>>({})
   const [subCustomFee, setSubCustomFee] = useState<Record<string, string>>({})
   const [subCanteenRate, setSubCanteenRate] = useState<Record<string, string>>({})
+  const scrollRestoredRef = useRef(false)
+
+  // Mémorise et restaure la position de scroll dans <main id="main-scroll-container">
+  useEffect(() => {
+    const mainEl = document.getElementById('main-scroll-container')
+    if (!mainEl) return
+    if (!scrollRestoredRef.current && savedScrollTop > 0) {
+      scrollRestoredRef.current = true
+      requestAnimationFrame(() => {
+        mainEl.scrollTop = savedScrollTop
+      })
+    }
+    const onScroll = () => {
+      setSavedScrollTop(mainEl.scrollTop)
+    }
+    mainEl.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      setSavedScrollTop(mainEl.scrollTop)
+      mainEl.removeEventListener('scroll', onScroll)
+    }
+  }, [result])
 
   const runScan = useCallback(async () => {
     if (!window.api?.sync?.scanInconsistencies) return
@@ -134,6 +187,21 @@ export const DataConsistencyAssistant: React.FC = () => {
   const apply = useCallback(
     async (finding: Finding, action: string, params: Record<string, any>, successFallback: string) => {
       if (!window.api?.sync?.applyRemediation) return
+      const isNonMutatingDecision =
+        ['keep', 'keep_both', 'keep_ok', 'review', 'confirm_present'].includes(String(params?.decision || '')) ||
+        action === 'review_only' ||
+        action === 'resolve_audit_signal'
+      const touchesMoney = MONEY_MODIFYING_ACTIONS.has(action) && !isNonMutatingDecision
+      if (touchesMoney && bypassZ) {
+        const okDouble = await confirmDialog({
+          title: 'Validation Direction (Ticket Z)',
+          message:
+            `Cette action modifie des données financières (${finding.title}) avec outrepassement éventuel du Ticket Z.\n\n` +
+            "Elle sera enregistrée dans settings_history et propagée sur tous les postes. Confirmez-vous l'exécution ?",
+          confirmText: 'Confirmer (2e validation)'
+        })
+        if (!okDouble) return
+      }
       setProcessingId(finding.id)
       try {
         const finalParams = bypassZ ? { ...params, bypassTicketZ: true } : params
@@ -186,6 +254,15 @@ export const DataConsistencyAssistant: React.FC = () => {
       message: `Appliquer automatiquement les ${autos.length} correction(s) évidente(s) ? Aucune donnée ne sera perdue.`
     })
     if (!okConfirm) return
+    const hasMoneyAuto = autos.some((f) => MONEY_MODIFYING_ACTIONS.has(f.action))
+    if (hasMoneyAuto && bypassZ) {
+      const okSecond = await confirmDialog({
+        title: 'Double confirmation financière (Ticket Z)',
+        message: `Confirmer l'application groupée sur ${autos.length} constat(s) avec contournement Ticket Z tracé dans settings_history ?`,
+        confirmText: 'Valider définitivement'
+      })
+      if (!okSecond) return
+    }
     setBatchRunning(true)
     let ok = 0
     for (const f of autos) {
@@ -340,11 +417,10 @@ export const DataConsistencyAssistant: React.FC = () => {
         />
         <span className="leading-relaxed">
           <span className="font-semibold flex items-center gap-1">
-            <ShieldAlert className="w-3.5 h-3.5" /> Outrepasser le Ticket Z (Direction)
+            <ShieldAlert className="w-3.5 h-3.5" /> Outrepasser le Ticket Z (Direction — actif par défaut)
           </span>
-          Autorise les corrections même si la caisse du jour est scellée. Réservé à la Direction pour
-          ce module de remédiation ; chaque action reste tracée (motif : « Assistant de cohérence »).
-          À n'activer qu'en connaissance de cause.
+          Autorise les corrections sur des journées clôturées (Z) avec double confirmation obligatoire
+          pour toute écriture financière et traçabilité complète dans <code>settings_history</code>.
         </span>
       </label>
 
@@ -422,7 +498,9 @@ export const DataConsistencyAssistant: React.FC = () => {
             </Button>
           </div>
           <div className="space-y-2">
-            {autos.map((f) => (
+            {autos.map((f) => {
+              const autoSid = getStudentIdForFinding(f)
+              return (
               <div key={f.id} className="p-3 border border-emerald-200 bg-emerald-50/40 rounded-lg">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="flex-1 min-w-[200px]">
@@ -441,6 +519,15 @@ export const DataConsistencyAssistant: React.FC = () => {
                     <p className="text-[11px] text-emerald-800 mt-1 flex items-start gap-1">
                       <Info className="w-3 h-3 shrink-0 mt-0.5" /> {f.recommendation}
                     </p>
+                    {autoSid && (
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/students/${autoSid}?tab=finance&from=assistant`)}
+                        className="mt-1 text-[10px] text-indigo-700 hover:underline inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Voir la fiche élève
+                      </button>
+                    )}
                   </div>
                   {f.action !== 'reconcile_blocked_event_payments' && (
                     <Button
@@ -535,8 +622,51 @@ export const DataConsistencyAssistant: React.FC = () => {
                     </div>
                   )
                 })()}
+                {f.action === 'resolve_receipt_collision' && Array.isArray(f.evidence?.lines) && (
+                  <div className="mt-2 border border-emerald-200 rounded bg-white divide-y divide-gray-100 max-h-36 overflow-y-auto">
+                    {(f.evidence.lines as Array<Record<string, any>>).map((l) => (
+                      <div key={l.id} className="p-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-semibold text-gray-800">{l.student}</span>
+                          <span className="text-gray-500"> · {(l.amount || 0).toLocaleString('fr-FR')} Ar · {l.type} · {l.date}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className={(l.printCount || 0) > 0 ? 'text-rose-600' : 'text-emerald-700 font-semibold'}>
+                            {(l.printCount || 0) > 0 ? `imprimé ×${l.printCount}` : 'non imprimé (cible renumérotation)'}
+                          </span>
+                          {l.studentId && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/students/${l.studentId}?tab=finance&from=assistant`)}
+                              className="text-[10px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+                            >
+                              <ExternalLink className="w-2.5 h-2.5" /> Fiche
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {f.action === 'resolve_duplicate_candidate' && Array.isArray(f.evidence?.lines) && (
+                  <div className="mt-2 border border-emerald-200 rounded bg-white divide-y divide-gray-100 max-h-36 overflow-y-auto">
+                    {(f.evidence.lines as Array<Record<string, any>>).map((l, idxLine) => (
+                      <div key={l.id} className="p-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono text-gray-800">{l.receipt || 'sans reçu'}</span>
+                          {l.description ? <span className="text-gray-600"> · {l.description}</span> : null}
+                          <span className="text-gray-400"> · {l.createdBy || ''}</span>
+                        </div>
+                        <span className={idxLine === 0 ? 'text-emerald-700 font-semibold text-[10px]' : 'text-rose-600 text-[10px]'}>
+                          {idxLine === 0 ? '✓ conservé' : 'à archiver'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            ))}
+              )
+            })}
           </div>
         </div>
       )}
@@ -595,7 +725,7 @@ export const DataConsistencyAssistant: React.FC = () => {
                 {showHeader && meta && (
                   <button
                     type="button"
-                    onClick={() => setCollapsed((p) => ({ ...p, [f.category]: !p[f.category] }))}
+                    onClick={() => toggleCollapsed(f.category)}
                     className="w-full text-left pt-2 pb-1 border-b border-gray-200 hover:bg-gray-50 rounded-t transition-colors"
                   >
                     <h4 className="text-xs font-bold text-gray-700 uppercase tracking-wide flex items-center gap-1.5">
@@ -641,14 +771,26 @@ export const DataConsistencyAssistant: React.FC = () => {
                     </span>
                   )}
 
-                  {['resolve_duplicate_candidate', 'resolve_receipt_collision', 'resolve_orphan_journal', 'resolve_duplicate_fee', 'resolve_orphan_fee'].includes(f.action) && (
-                    <button
-                      onClick={() => navigate('/finance/tracabilite')}
-                      className="text-[10px] text-indigo-600 hover:underline flex items-center gap-1 w-fit"
-                    >
-                      <ExternalLink className="w-3 h-3" /> Vérifier dans la Traçabilité
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-3">
+                    {getStudentIdForFinding(f) && (
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/students/${getStudentIdForFinding(f)}?tab=finance&from=assistant`)}
+                        className="text-[11px] font-medium text-blue-700 hover:underline flex items-center gap-1 w-fit"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Voir la fiche paiements de l&apos;élève
+                      </button>
+                    )}
+                    {['resolve_duplicate_candidate', 'resolve_receipt_collision', 'resolve_orphan_journal', 'resolve_duplicate_fee', 'resolve_orphan_fee', 'resolve_receipt_compliance', 'resolve_abnormal_amount', 'resolve_audit_signal'].includes(f.action) && (
+                      <button
+                        type="button"
+                        onClick={() => navigate('/finance/tracabilite')}
+                        className="text-[10px] text-indigo-600 hover:underline flex items-center gap-1 w-fit"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Vérifier dans la Traçabilité
+                      </button>
+                    )}
+                  </div>
 
                   {/* Orphan group: reassign or archive */}
                   {f.action === 'review_orphan' && (
@@ -791,10 +933,11 @@ export const DataConsistencyAssistant: React.FC = () => {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => navigate('/finance/tracabilite')}
+                        onClick={() => navigate(String(f.params?.targetPath || '/finance/tracabilite'))}
                         className="text-xs h-7 text-indigo-700 border-indigo-300 hover:bg-indigo-50"
                       >
-                        <ExternalLink className="w-3.5 h-3.5 mr-1" /> Ouvrir la Traçabilité
+                        <ExternalLink className="w-3.5 h-3.5 mr-1" />{' '}
+                        {f.params?.targetPath === '/finance' ? 'Ouvrir la Caisse' : 'Ouvrir la Traçabilité'}
                       </Button>
                       <Button
                         size="sm"
@@ -906,20 +1049,33 @@ export const DataConsistencyAssistant: React.FC = () => {
                     )
                   })()}
 
-                  {/* Collision de reçu (classe A) : conserver ou renuméroter le plus récent */}
+                  {/* Collision de reçu (classe A) : conserver ou renuméroter (Option A : non imprimé prioritaire) */}
                   {f.action === 'resolve_receipt_collision' && (() => {
                     const lines = (f.evidence?.lines || []) as Array<Record<string, any>>
                     const laterPrinted = !!f.params.laterPrinted
+                    const targetPid = String(f.params.targetPaymentId || f.params.laterPaymentId || '')
                     return (
                       <div className="space-y-2 pt-1">
                         <div className="border border-gray-200 rounded bg-white divide-y divide-gray-100 max-h-40 overflow-y-auto">
                           {lines.map((l) => (
-                            <div key={l.id} className="p-2 text-[11px] flex flex-wrap justify-between gap-1">
-                              <span className="font-semibold text-gray-800">{l.student}</span>
+                            <div key={l.id} className="p-2 text-[11px] flex flex-wrap justify-between items-center gap-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-semibold text-gray-800">{l.student}</span>
+                                {l.studentId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => navigate(`/students/${l.studentId}?tab=finance&from=assistant`)}
+                                    className="text-[10px] text-blue-700 hover:underline inline-flex items-center gap-0.5"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5" /> Fiche
+                                  </button>
+                                )}
+                              </div>
                               <span>{(l.amount || 0).toLocaleString('fr-FR')} Ar · {l.type} · {l.date}</span>
                               <span>{l.createdBy} · {l.createdAt ? new Date(l.createdAt).toLocaleString('fr-FR') : ''}</span>
-                              <span className={(l.printCount || 0) > 0 ? 'text-rose-600' : 'text-gray-400'}>
+                              <span className={(l.printCount || 0) > 0 ? 'text-rose-600' : 'text-emerald-700 font-medium'}>
                                 {(l.printCount || 0) > 0 ? `imprimé ×${l.printCount}` : 'non imprimé'}
+                                {targetPid === l.id ? ' (cible)' : ''}
                               </span>
                             </div>
                           ))}
@@ -939,8 +1095,8 @@ export const DataConsistencyAssistant: React.FC = () => {
                             disabled={processingId === f.id}
                             onClick={async () => {
                               const msg = laterPrinted
-                                ? "ATTENTION : le reçu le plus récent a DÉJÀ été imprimé et est détenu par le parent. Le renuméroter créera un écart papier↔système (la référence d'origine sera conservée). Confirmer explicitement ?"
-                                : "Renuméroter le paiement le plus récent (jamais imprimé) pour lever la collision ? La référence d'origine sera conservée et propagée."
+                                ? "ATTENTION : ce reçu a DÉJÀ été imprimé et peut être détenu par le parent. Le renuméroter attribuera un nouveau n° tout en gardant l'ancien numéro dans « Référence d'origine » pour le suivi papier. Confirmer ?"
+                                : "Renuméroter ce paiement non imprimé pour lever la collision ? La référence d'origine sera conservée et propagée."
                               const ok = await confirmDialog({
                                 title: 'Renuméroter le reçu',
                                 message: msg,
@@ -948,11 +1104,11 @@ export const DataConsistencyAssistant: React.FC = () => {
                                 variant: laterPrinted ? 'danger' : 'default'
                               })
                               if (!ok) return
-                              apply(f, 'resolve_receipt_collision', { ...f.params, decision: 'renumber_later', confirmPrinted: true }, 'Reçu renuméroté, référence d\'origine préservée.')
+                              apply(f, 'resolve_receipt_collision', { ...f.params, decision: 'renumber_target', confirmPrinted: true }, "Reçu renuméroté, référence d'origine préservée.")
                             }}
                             className="text-xs h-7 bg-amber-600 hover:bg-amber-700 text-white"
                           >
-                            <ArrowUpToLine className="w-3.5 h-3.5 mr-1" /> Renuméroter le plus récent
+                            <ArrowUpToLine className="w-3.5 h-3.5 mr-1" /> Renuméroter la cible
                           </Button>
                         </div>
                       </div>
@@ -1037,14 +1193,15 @@ export const DataConsistencyAssistant: React.FC = () => {
                     )
                   })()}
 
-                  {/* Journal orphelin (classe D) : détails complets + archiver avec motif pré-rempli ou consulter */}
+                  {/* Journal orphelin (classe D) : détails complets + vérification fiche élève + recréer/archiver */}
                   {f.action === 'resolve_orphan_journal' && (() => {
                     const ev = (f.evidence || {}) as Record<string, any>
                     const effectiveReason = archiveReason[f.id] ?? String(f.params?.suggestedReason || '')
+                    const alreadyCovered = Boolean(ev.alreadyCovered)
                     return (
                       <div className="space-y-2 pt-1">
                         <div className="border border-gray-200 rounded bg-white p-2.5 text-[11px] space-y-1">
-                          <div className="flex flex-wrap gap-x-4 gap-y-1">
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                             <span>
                               <b className="text-gray-700">Élève rattaché :</b>{' '}
                               <span className="text-gray-900 font-medium">{ev.studentName || 'Non renseigné'}</span>
@@ -1068,6 +1225,18 @@ export const DataConsistencyAssistant: React.FC = () => {
                             {ev.category ? <span className="text-gray-500"> ({ev.category}{ev.paymentMethod ? ` · ${ev.paymentMethod}` : ''})</span> : null}
                           </div>
                           <div>
+                            <b className="text-gray-700">Vérification fiche paiements élève :</b>{' '}
+                            {alreadyCovered ? (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                Déjà payé/couvert sur la fiche ({ev.coveringReceipt} du {ev.coveringDate}) — aucun manque à gagner
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-semibold">
+                                Aucun paiement actif équivalent trouvé sur la fiche élève
+                              </span>
+                            )}
+                          </div>
+                          <div>
                             <b className="text-gray-700">Origine du blocage :</b>{' '}
                             <span className={ev.parentDeleted ? 'text-amber-800 font-medium' : 'text-rose-700 font-medium'}>
                               {ev.causeLabel || `Paiement lié absent (${ev.relatedPaymentId || ''})`}
@@ -1078,11 +1247,28 @@ export const DataConsistencyAssistant: React.FC = () => {
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
+                          {!!ev.relatedStudentId && !alreadyCovered && (
+                            <Button
+                              size="sm"
+                              disabled={processingId === f.id}
+                              onClick={async () => {
+                                const ok = await confirmDialog({
+                                  title: 'Recréer le paiement lié sur la fiche élève',
+                                  message: `Restaurer/recréer le paiement de ${Number(ev.amount || 0).toLocaleString('fr-FR')} Ar pour ${ev.studentName} à partir de cette écriture caisse (${ev.receipt || ''}) ? Aucune nouvelle écriture de caisse ne sera ajoutée.`
+                                })
+                                if (!ok) return
+                                apply(f, 'resolve_orphan_journal', { ...f.params, decision: 'recreate_payment', studentId: ev.relatedStudentId }, 'Paiement rattaché sur la fiche élève.')
+                              }}
+                              className="text-xs h-7 bg-blue-600 hover:bg-blue-700 text-white"
+                            >
+                              <CheckCircle className="w-3.5 h-3.5 mr-1" /> Recréer le paiement lié
+                            </Button>
+                          )}
                           <Input
                             placeholder="Motif d'archivage (audit)..."
                             value={effectiveReason}
                             onChange={(e) => setArchiveReason((p) => ({ ...p, [f.id]: e.target.value }))}
-                            className="text-xs h-7 bg-white flex-1 min-w-[220px]"
+                            className="text-xs h-7 bg-white flex-1 min-w-[200px]"
                           />
                           <Button
                             size="sm"
@@ -1344,6 +1530,18 @@ export const DataConsistencyAssistant: React.FC = () => {
                                       <div>
                                         <span className="font-semibold text-gray-900">{l.studentName}</span>
                                         <span className="text-gray-500"> · {l.className || 'N/A'} · {l.schoolYear}</span>
+                                        {l.studentId && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.preventDefault()
+                                              navigate(`/students/${l.studentId}?tab=finance&from=assistant`)
+                                            }}
+                                            className="ml-2 text-[10px] text-blue-700 hover:underline inline-flex items-center gap-0.5"
+                                          >
+                                            <ExternalLink className="w-2.5 h-2.5" /> Fiche
+                                          </button>
+                                        )}
                                         <div className="text-[10px] text-gray-400">
                                           Axe actuel : <span className="text-rose-700 font-medium">{l.currentRoute || 'Aucun'}</span>
                                           {l.busPaymentsCount > 0 ? <span className="text-emerald-700 ml-2">({l.busPaymentsCount} paiement(s) bus)</span> : null}
@@ -1586,6 +1784,16 @@ export const DataConsistencyAssistant: React.FC = () => {
                                 <span className="text-[10px] text-blue-700">
                                   {chosenKeepId === l.id ? '✓ fiche principale' : ''}
                                 </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    navigate(`/students/${l.id}?tab=finance&from=assistant`)
+                                  }}
+                                  className="text-[10px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+                                >
+                                  <ExternalLink className="w-2.5 h-2.5" /> Fiche
+                                </button>
                               </div>
                             </button>
                           ))}
@@ -1635,6 +1843,158 @@ export const DataConsistencyAssistant: React.FC = () => {
                             className="text-xs h-7 text-emerald-700 border-emerald-300 hover:bg-emerald-50"
                           >
                             <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Laisser séparés
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })()}
+
+                  {/* Signaux d'audit réels */}
+                  {f.action === 'resolve_audit_signal' && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={processingId === f.id}
+                        onClick={() => apply(f, 'resolve_audit_signal', { ...f.params, decision: 'confirm_ok' }, 'Signal confirmé normal.')}
+                        className="text-xs h-7 text-emerald-700 border-emerald-300 hover:bg-emerald-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Confirmer normal
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Conformité des reçus */}
+                  {f.action === 'resolve_receipt_compliance' && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={processingId === f.id}
+                        onClick={() => apply(f, 'resolve_receipt_compliance', { ...f.params, decision: 'keep_ok' }, 'Reçu validé.')}
+                        className="text-xs h-7 text-emerald-700 border-emerald-300 hover:bg-emerald-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Conserver tel quel
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={processingId === f.id}
+                        onClick={async () => {
+                          const printed = Number(f.evidence?.printCount || 0) > 0
+                          const ok = await confirmDialog({
+                            title: 'Normaliser le numéro de reçu',
+                            message: printed
+                              ? 'Ce reçu a déjà été imprimé. Lui attribuer un nouveau numéro conforme en conservant l&apos;ancien en référence d&apos;origine ?'
+                              : 'Attribuer un numéro de reçu conforme REC-AAAA-C<poste>-XXXXX en conservant l&apos;ancien en référence d&apos;origine ?',
+                            confirmText: 'Normaliser',
+                            variant: printed ? 'danger' : 'default'
+                          })
+                          if (!ok) return
+                          apply(f, 'resolve_receipt_compliance', { ...f.params, decision: 'renumber', confirmPrinted: true }, 'Reçu normalisé.')
+                        }}
+                        className="text-xs h-7 bg-blue-600 hover:bg-blue-700 text-white"
+                      >
+                        <ArrowUpToLine className="w-3.5 h-3.5 mr-1" /> Attribuer un n° conforme
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Montants anormaux (0 Ar en cash / négatifs) */}
+                  {f.action === 'resolve_abnormal_amount' && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {!!f.params.isZeroCash && (
+                        <Button
+                          size="sm"
+                          disabled={processingId === f.id}
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              title: 'Convertir en Remise (0 Ar)',
+                              message: "Marquer cet enregistrement à 0 Ar comme une remise / gratuité officielle (méthode 'discount') ? Ce paiement ne sera plus signalé comme anormal."
+                            })
+                            if (!ok) return
+                            apply(f, 'resolve_abnormal_amount', { ...f.params, decision: 'to_discount' }, 'Converti en remise.')
+                          }}
+                          className="text-xs h-7 bg-emerald-600 hover:bg-emerald-700 text-white"
+                        >
+                          <CheckCircle className="w-3.5 h-3.5 mr-1" /> Passer en Remise
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={processingId === f.id}
+                        onClick={() => apply(f, 'resolve_abnormal_amount', { ...f.params, decision: 'keep_ok' }, 'Montant validé.')}
+                        className="text-xs h-7 text-gray-700 border-gray-300"
+                      >
+                        Conserver tel quel
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={processingId === f.id}
+                        onClick={async () => {
+                          const ok = await confirmDialog({
+                            title: 'Archiver cette écriture',
+                            message: "Archiver (soft-delete) ce paiement à montant anormal ? Action réversible et propagée.",
+                            confirmText: 'Archiver',
+                            variant: 'danger'
+                          })
+                          if (!ok) return
+                          apply(f, 'resolve_abnormal_amount', { ...f.params, decision: 'archive' }, 'Écriture archivée.')
+                        }}
+                        className="text-xs h-7 text-rose-600 border-rose-300 hover:bg-rose-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 mr-1" /> Archiver
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Vérification présence PASCOMA (2026-2027) */}
+                  {f.action === 'resolve_pascoma_candidate' && (() => {
+                    const ev = (f.evidence || {}) as Record<string, any>
+                    return (
+                      <div className="space-y-2 pt-1">
+                        <div className="border border-gray-200 rounded bg-white p-2.5 text-[11px] space-y-1">
+                          <div className="flex flex-wrap gap-x-4 gap-y-1">
+                            <span><b className="text-gray-700">Matricule :</b> <span className="font-mono">{ev.registrationNumber || '—'}</span></span>
+                            <span><b className="text-gray-700">Classe :</b> {ev.className || '?'}</span>
+                            {ev.dob ? <span><b className="text-gray-700">Né(e) :</b> {ev.dob}</span> : null}
+                            <span className={ev.hasRecentPay ? 'text-emerald-700 font-semibold' : 'text-amber-800 font-medium'}>
+                              {ev.paymentCount || 0} paiement(s) · {Number(ev.paymentTotal || 0).toLocaleString('fr-FR')} Ar
+                              {ev.lastPaymentDate ? ` (dernier : ${ev.lastPaymentDate})` : ' (aucun)'}
+                            </span>
+                          </div>
+                          {ev.closestPascomaName && (
+                            <div className="text-indigo-800">
+                              <b>Correspondance proche sur PASCOMA (#{ev.closestPascomaNum}) :</b> « {ev.closestPascomaName} » ({ev.closestPascomaClass}{ev.closestPascomaDob ? ` · ${ev.closestPascomaDob}` : ''})
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={processingId === f.id}
+                            onClick={() => apply(f, 'resolve_pascoma_candidate', { ...f.params, decision: 'confirm_present' }, 'Élève confirmé présent.')}
+                            className="text-xs h-7 text-emerald-700 border-emerald-300 hover:bg-emerald-50"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Confirmer présent à l&apos;école
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={processingId === f.id}
+                            onClick={async () => {
+                              const ok = await confirmDialog({
+                                title: "Marquer l'élève comme Quitté",
+                                message: `Marquer ${ev.studentName} comme Quitté(e) au ${ev.suggestedDepartureDate} ?\n\nL'élève sera retiré de la liste active et des alertes d'impayés sur TOUS les PC tout en gardant son historique de reçus.`,
+                                confirmText: 'Marquer Quitté'
+                              })
+                              if (!ok) return
+                              apply(f, 'resolve_pascoma_candidate', { ...f.params, decision: 'mark_departed', departureDate: ev.suggestedDepartureDate }, 'Élève marqué Quitté et synchronisé.')
+                            }}
+                            className="text-xs h-7 bg-amber-600 hover:bg-amber-700 text-white"
+                          >
+                            <UserCheck className="w-3.5 h-3.5 mr-1" /> Marquer Quitté ({ev.suggestedDepartureDate})
                           </Button>
                         </div>
                       </div>

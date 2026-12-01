@@ -42,6 +42,7 @@ interface TraceRow {
   payment_method?: string
   school_year?: string
   receipt_number?: string
+  original_receipt_number?: string
   origin_station?: string
   created_by?: string
   created_at?: string
@@ -215,6 +216,7 @@ export default function PaymentTraceability(): React.JSX.Element {
       'Mois',
       'Montant',
       'Recu',
+      'Ancien recu',
       'Poste origine',
       'Operateur',
       'Cree le',
@@ -234,6 +236,7 @@ export default function PaymentTraceability(): React.JSX.Element {
         r.month || '',
         r.amount,
         r.receipt_number || '',
+        r.original_receipt_number || '',
         r.origin_station || '',
         r.created_by || '',
         r.created_at || '',
@@ -463,6 +466,11 @@ export default function PaymentTraceability(): React.JSX.Element {
                       </td>
                       <td className="py-2 px-3">
                         <div className="font-mono text-[11px] text-gray-800">{r.receipt_number || '—'}</div>
+                        {r.original_receipt_number && (
+                          <div className="font-mono text-[10px] text-amber-700" title="Référence papier d'origine avant renumérotation">
+                            Orig. : {r.original_receipt_number}
+                          </div>
+                        )}
                         <div className="text-[10px] text-gray-400">
                           {r.origin_station ? `Poste ${r.origin_station}` : 'Poste inconnu (legacy)'}
                         </div>

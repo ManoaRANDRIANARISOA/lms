@@ -868,9 +868,9 @@ export class PaymentRepository {
     if (filters.search) {
       const t = `%${filters.search.toLowerCase()}%`
       conditions.push(
-        '(lower(s.first_name) LIKE ? OR lower(s.last_name) LIKE ? OR lower(s.registration_number) LIKE ? OR lower(sp.receipt_number) LIKE ? OR lower(sp.description) LIKE ? OR lower(sp.created_by) LIKE ?)'
+        "(lower(s.first_name) LIKE ? OR lower(s.last_name) LIKE ? OR lower(s.registration_number) LIKE ? OR lower(sp.receipt_number) LIKE ? OR lower(COALESCE(sp.original_receipt_number, '')) LIKE ? OR lower(sp.description) LIKE ? OR lower(sp.created_by) LIKE ?)"
       )
-      params.push(t, t, t, t, t, t)
+      params.push(t, t, t, t, t, t, t)
     }
 
     const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : ''

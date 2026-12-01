@@ -13,6 +13,7 @@
  * Les numéros de reçu existants ne sont JAMAIS renumérotés.
  */
 
+import { randomUUID } from 'crypto'
 import db from '../database/db'
 import {
   supabase,
@@ -26,6 +27,7 @@ import { SettingsRepository } from '../database/repositories/settings.repository
 import { CashJournalRepository } from '../database/repositories/cashjournal.repository'
 import { PaymentRepository } from '../database/repositories/payment.repository'
 import { getCurrentUser } from '../auth/auth.service'
+import { PASCOMA_27_STUDENTS } from '../data/pascoma_27'
 
 export interface RemediationFinding {
   id: string
@@ -102,6 +104,85 @@ function trace(key: string, oldVal: unknown, newVal: unknown, changedBy: string)
 function actingUser(): string {
   const u = getCurrentUser()
   return u?.username || u?.id || 'remediation_assistant'
+}
+
+/** Décisions partagées entre postes (synchronisées via settings.remediation_decisions). */
+function getSharedDecisions(): Record<string, { status: string; at: string; by?: string }> {
+  try {
+    const raw = SettingsRepository.get('remediation_decisions')
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {}
+  } catch {
+    return {}
+  }
+}
+
+function isDecisionRecorded(
+  shared: Record<string, { status: string; at: string; by?: string }>,
+  localHistorySet: Set<string> | null,
+  decisionKey: string,
+  historyKey?: string
+): boolean {
+  if (decisionKey in shared) return true
+  if (historyKey && localHistorySet?.has(historyKey)) return true
+  if (historyKey) {
+    const found = db
+      .prepare('SELECT 1 FROM settings_history WHERE key = ? LIMIT 1')
+      .get(historyKey)
+    if (found) return true
+  }
+  return false
+}
+
+function recordDecision(
+  decisionKey: string,
+  status: string,
+  changedBy: string,
+  oldVal: unknown = null,
+  newVal: Record<string, unknown> = {}
+): void {
+  const at = new Date().toISOString()
+  trace(decisionKey, oldVal, { ...newVal, status, at }, changedBy)
+  try {
+    const current = getSharedDecisions()
+    current[decisionKey] = { status, at, by: changedBy }
+    SettingsRepository.set('remediation_decisions', current)
+  } catch (e) {
+    console.warn('[Remediation] shared decision save failed:', e)
+  }
+}
+
+function trigramSim(aRaw: string, bRaw: string): number {
+  const a = normalizeName(aRaw).replace(/\s+/g, '')
+  const b = normalizeName(bRaw).replace(/\s+/g, '')
+  if (!a || !b) return 0
+  if (a === b) return 1
+  if (a.length < 3 || b.length < 3) return a === b ? 1 : 0
+  const sa = new Set<string>()
+  const sb = new Set<string>()
+  for (let i = 0; i <= a.length - 3; i++) sa.add(a.slice(i, i + 3))
+  for (let i = 0; i <= b.length - 3; i++) sb.add(b.slice(i, i + 3))
+  let inter = 0
+  for (const t of sa) if (sb.has(t)) inter++
+  return inter / (sa.size + sb.size - inter)
+}
+
+function normClassCompact(c: string | null | undefined): string {
+  const s = normalizeName(c || '').replace(/\s+/g, '')
+  const map: Record<string, string> = {
+    '6e': '6eme',
+    '6ei': '6eme',
+    '6eii': '6eme',
+    '5e': '5eme',
+    '4e': '4eme',
+    '3e': '3eme',
+    '2nd': '2nde',
+    '1er': '1ere',
+    ts: 'terminale',
+    td: 'td',
+    ta: 'ta'
+  }
+  return map[s] || s
 }
 
 /** Fetch paginated cloud id/deleted/updated_at set for a table (read-only). */
@@ -263,6 +344,7 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
   const scannedAt = new Date().toISOString()
   const year = currentSchoolYear()
   const station = stationCode()
+  const sharedDecisions = getSharedDecisions()
   const findings: RemediationFinding[] = []
 
   // --- A. Paiements orphelins sur élève supprimé / introuvable ---
@@ -401,8 +483,9 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       last_name: string
     }>
 
-    const stale: Array<{ feeId: string; name: string; oldPrice: number; newPrice: number; oldClass: string; newClass: string }> = []
+    const stale: Array<{ feeId: string; studentId: string; name: string; oldPrice: number; newPrice: number; oldClass: string; newClass: string }> = []
     for (const f of fees) {
+      if (isDecisionRecorded(sharedDecisions, null, `fee_keep:${f.fee_id}`, `remediation:fee_keep:${f.fee_id}`)) continue
       const activeClass =
         f.student_class && f.student_class !== 'Non inscrit' && f.student_class !== 'Classe non spécifiée'
           ? f.student_class
@@ -420,6 +503,7 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       if (stalePrice || staleClass || staleLevel) {
         stale.push({
           feeId: f.fee_id,
+          studentId: f.student_id,
           name: `${f.last_name} ${f.first_name}`.trim(),
           oldPrice: Number(f.monthly_tuition) || 0,
           newPrice: cfg.price,
@@ -439,45 +523,102 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
         detail: `Fiche actuelle : ${f.oldPrice.toLocaleString('fr-FR')} Ar${f.oldClass ? ` (${f.oldClass})` : ''}. Grille centralisée de la classe réelle « ${f.newClass} » : ${f.newPrice.toLocaleString('fr-FR')} Ar.`,
         recommendation: `Si ${f.oldPrice.toLocaleString('fr-FR')} Ar est un tarif négocié/personnalisé, CONSERVER. Sinon appliquer la grille (${f.newPrice.toLocaleString('fr-FR')} Ar). Décision par élève, aucun écrasement automatique.`,
         action: 'realign_fee_single',
-        params: { feeId: f.feeId },
+        params: { feeId: f.feeId, studentId: f.studentId },
         affectedCount: 1,
         amountImpact: Math.abs(f.newPrice - f.oldPrice),
-        evidence: { name: f.name, oldPrice: f.oldPrice, newPrice: f.newPrice, oldClass: f.oldClass, newClass: f.newClass }
+        evidence: { studentId: f.studentId, name: f.name, oldPrice: f.oldPrice, newPrice: f.newPrice, oldClass: f.oldClass, newClass: f.newClass }
       })
     }
   } catch (e) {
     console.warn('[Remediation] fee scan failed:', e)
   }
 
-  // --- C. Signaux d'audit (mois décalé / antidaté) — informationnel ---
+  // --- C. Signaux d'audit réels (mois hors exercice ou antidatage récent > 7 jours) ---
+  // Les paiements normaux en avance/arriérés dans le même exercice scolaire et les saisies
+  // historiques d'avant mise en service (< 2026-10-01) ne sont plus signalés.
   try {
-    const shifted = db
+    const [yrStart, yrEnd] = year.split('-')
+    const abnormalRows = db
       .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments
-         WHERE deleted = 0 AND payment_type = 'tuition'
-           AND month IS NOT NULL AND month != ''
-           AND substr(month, 1, 7) != substr(payment_date, 1, 7)`
+        `SELECT sp.id, sp.student_id, sp.payment_type, sp.month, sp.amount, sp.payment_date,
+                sp.created_at, sp.receipt_number, sp.school_year,
+                s.first_name, s.last_name, s.class
+         FROM student_payments sp
+         JOIN students s ON s.id = sp.student_id AND s.deleted = 0
+         WHERE sp.deleted = 0
+           AND (
+             (
+               sp.payment_type = 'tuition' AND sp.month IS NOT NULL AND TRIM(sp.month) != ''
+               AND ? != '' AND ? != ''
+               AND substr(sp.month, 1, 4) NOT IN (?, ?)
+             )
+             OR (
+               substr(sp.created_at, 1, 10) >= '2026-10-01'
+               AND substr(sp.payment_date, 1, 10) != ''
+               AND julianday(substr(sp.created_at, 1, 10)) - julianday(substr(sp.payment_date, 1, 10)) > 7
+             )
+           )
+         ORDER BY sp.payment_date DESC
+         LIMIT 100`
       )
-      .get() as { c: number }
-    const backdated = db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments
-         WHERE deleted = 0 AND substr(payment_date, 1, 10) < substr(created_at, 1, 10)`
-      )
-      .get() as { c: number }
-    if ((shifted?.c || 0) > 0 || (backdated?.c || 0) > 0) {
+      .all(yrStart || '', yrEnd || '', yrStart || '', yrEnd || '') as Array<{
+      id: string
+      student_id: string
+      payment_type: string
+      month: string | null
+      amount: number
+      payment_date: string
+      created_at: string
+      receipt_number: string | null
+      school_year: string | null
+      first_name: string
+      last_name: string
+      class: string | null
+    }>
+
+    for (const r of abnormalRows) {
+      if (isDecisionRecorded(sharedDecisions, null, `audit_signal_ok:${r.id}`, `remediation:audit_signal_ok:${r.id}`)) {
+        continue
+      }
+      const studentName = `${r.last_name || ''} ${r.first_name || ''}`.trim()
+      const createdDay = (r.created_at || '').slice(0, 10)
+      const payDay = (r.payment_date || '').slice(0, 10)
+      const outsideMonth =
+        r.payment_type === 'tuition' &&
+        r.month &&
+        yrStart &&
+        yrEnd &&
+        !r.month.startsWith(`${yrStart}-`) &&
+        !r.month.startsWith(`${yrEnd}-`)
+      const reason = outsideMonth
+        ? `Mois payé (${r.month}) hors de l'année scolaire ${year}`
+        : `Saisi le ${createdDay} avec date de paiement antidatée au ${payDay}`
+
       findings.push({
-        id: 'audit_signals',
+        id: `audit_signal:${r.id}`,
         category: 'audit_signal',
         classification: 'decision',
         severity: 'low',
-        title: `Signaux d'audit : ${shifted?.c || 0} mois décalé(s), ${backdated?.c || 0} antidaté(s)`,
-        detail: `Des paiements ont un mois comptable différent du mois de la date de paiement, ou une date de paiement antérieure à la date de création.`,
-        recommendation: `Contrôler dans l'onglet Traçabilité (Finance) pour distinguer erreur de manipulation et comportement logiciel. Aucune correction automatique : décision au cas par cas.`,
-        action: 'review_only',
-        params: {},
-        affectedCount: (shifted?.c || 0) + (backdated?.c || 0),
-        evidence: { shifted: shifted?.c || 0, backdated: backdated?.c || 0 }
+        title: `Signal d'audit — ${studentName} (${(r.amount || 0).toLocaleString('fr-FR')} Ar · ${r.receipt_number || 'sans reçu'})`,
+        detail: `${reason}. Type : ${r.payment_type}${r.month ? ` (${r.month})` : ''} · Classe : ${r.class || 'N/A'}.`,
+        recommendation: `Ouvrez la fiche de l'élève pour vérifier que la date et le mois correspondent bien au reçu papier. Si tout est correct, cliquez sur « Confirmer normal ».`,
+        action: 'resolve_audit_signal',
+        params: { paymentId: r.id, studentId: r.student_id },
+        affectedCount: 1,
+        amountImpact: r.amount || 0,
+        evidence: {
+          paymentId: r.id,
+          studentId: r.student_id,
+          studentName,
+          className: r.class || '',
+          paymentType: r.payment_type,
+          month: r.month || '',
+          amount: r.amount || 0,
+          paymentDate: payDay,
+          createdAt: createdDay,
+          receiptNumber: r.receipt_number || '',
+          reason
+        }
       })
     }
   } catch (e) {
@@ -574,6 +715,16 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       .all() as Array<{ receipt_number: string; c: number; distinct_students: number; total: number }>
 
     for (const col of collisions) {
+      if (
+        isDecisionRecorded(
+          sharedDecisions,
+          null,
+          `collision_keep:${col.receipt_number}`,
+          `remediation:collision_keep:${col.receipt_number}`
+        )
+      ) {
+        continue
+      }
       const lines = db
         .prepare(
           `SELECT sp.id, sp.student_id, sp.amount, sp.payment_type, sp.payment_date, sp.created_at,
@@ -596,30 +747,42 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
         last_name: string | null
       }>
       if (lines.length < 2) continue
-      const later = lines[lines.length - 1]
-      const laterPrinted = (later.print_count || 0) > 0
+      // Option A : renuméroter en priorité l'écriture NON IMPRIMÉE (print_count = 0) pour
+      // ne jamais contredire un reçu papier déjà remis au parent. L'ancien numéro est préservé dans original_receipt_number.
+      const unprintedLines = lines.filter((l) => (l.print_count || 0) === 0)
+      const printedLines = lines.filter((l) => (l.print_count || 0) > 0)
+      const targetLine =
+        unprintedLines.length > 0 ? unprintedLines[unprintedLines.length - 1] : lines[lines.length - 1]
+      const targetPrinted = (targetLine.print_count || 0) > 0
+      const canAutoRenumber = unprintedLines.length > 0 && lines.length === 2
+
       findings.push({
         id: `receipt_collision:${col.receipt_number}`,
         category: 'receipt_collision',
-        classification: 'decision',
+        classification: canAutoRenumber ? 'auto' : 'decision',
         severity: 'high',
         title: `Collision de reçu ${col.receipt_number} — ${col.distinct_students} élèves distincts`,
-        detail: `${col.c} paiements réels (${(col.total || 0).toLocaleString('fr-FR')} Ar au total) partagent le même numéro de reçu. Ce sont des encaissements DISTINCTS : aucune fusion ne doit être faite. Le plus récent est ${col.receipt_number} (${later.last_name || ''} ${later.first_name || ''}, ${later.payment_date}).`,
-        recommendation: laterPrinted
-          ? `Le reçu le plus récent a DÉJÀ été imprimé (document légal détenu par le parent). Par défaut : CONSERVER les deux tel quel. Une renumérotation n'est possible qu'avec validation explicite et préservation de la référence d'origine.`
-          : `Le reçu le plus récent n'a jamais été imprimé (aucun document papier émis). Vous pouvez le renuméroter proprement (référence d'origine conservée) pour lever la collision, ou conserver les deux.`,
+        detail: `${col.c} paiements réels (${(col.total || 0).toLocaleString('fr-FR')} Ar) partagent ce n° de reçu. ${printedLines.length > 0 && unprintedLines.length > 0 ? `L'écriture de ${targetLine.last_name || ''} ${targetLine.first_name || ''} (${targetLine.payment_date}) n'a JAMAIS été imprimée.` : `Reçu à traiter : ${targetLine.last_name || ''} ${targetLine.first_name || ''} (${targetLine.payment_date}).`}`,
+        recommendation: canAutoRenumber
+          ? `Option sûre (automatique) : attribuer un nouveau n° unique au paiement NON imprimé (${targetLine.last_name || ''} ${targetLine.first_name || ''}), tout en gardant ${col.receipt_number} en référence d'origine. Le reçu déjà imprimé remis au parent reste intact.`
+          : targetPrinted
+            ? `Les deux reçus ont été imprimés : choisir « Renuméroter la cible » (l'ancien n° est conservé dans original_receipt_number pour le suivi papier) ou « Conserver les deux ».`
+            : `Vous pouvez attribuer un nouveau n° de reçu à l'une des écritures en conservant la référence d'origine.`,
         action: 'resolve_receipt_collision',
         params: {
           receiptNumber: col.receipt_number,
-          laterPaymentId: later.id,
-          laterPrinted,
-          schoolYear: later.school_year || year
+          laterPaymentId: targetLine.id,
+          targetPaymentId: targetLine.id,
+          laterPrinted: targetPrinted,
+          schoolYear: targetLine.school_year || year,
+          ...(canAutoRenumber ? { decision: 'renumber_target' } : {})
         },
         affectedCount: col.c,
         amountImpact: col.total || 0,
         evidence: {
           receiptNumber: col.receipt_number,
-          laterPrinted,
+          laterPrinted: targetPrinted,
+          targetPaymentId: targetLine.id,
           lines: lines.map((l) => ({
             id: l.id,
             student: `${l.last_name || ''} ${l.first_name || ''}`.trim(),
@@ -638,17 +801,16 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     console.warn('[Remediation] receipt collision scan failed:', e)
   }
 
-  // --- F. Candidats doublons (classe B) — JAMAIS de fusion automatique ---
-  // Même élève + type + mois + montant + date. Le critère sur-capture les achats
-  // multiples légitimes (ex. 2 articles d'uniforme au même prix le même jour).
-  // Chaque candidat est présenté avec un niveau de confiance ; l'humain décide.
+  // --- F. Candidats doublons (classe B) — exclut les libellés différents (ex. Tablier vs T-shirt) ---
   try {
     const dupGroups = db
       .prepare(
-        `SELECT student_id, payment_type, month, amount, payment_date, COUNT(*) AS c
+        `SELECT student_id, payment_type, month, amount, payment_date,
+                COALESCE(LOWER(TRIM(description)), '') AS desc_norm,
+                COUNT(*) AS c
          FROM student_payments
          WHERE deleted = 0
-         GROUP BY student_id, payment_type, month, amount, payment_date
+         GROUP BY student_id, payment_type, month, amount, payment_date, COALESCE(LOWER(TRIM(description)), '')
          HAVING COUNT(*) > 1`
       )
       .all() as Array<{
@@ -657,11 +819,23 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       month: string | null
       amount: number
       payment_date: string
+      desc_norm: string
       c: number
     }>
 
     const onceTypes = new Set(['enrollment', 'reenrollment', 'fram', 'tuition'])
     for (const g of dupGroups) {
+      const groupKey = `${g.student_id}:${g.payment_type}:${g.payment_date}:${g.amount}:${g.month || 'null'}:${g.desc_norm || ''}`
+      if (
+        isDecisionRecorded(
+          sharedDecisions,
+          null,
+          `duplicate_keep_both:${groupKey}`,
+          `remediation:duplicate_keep_both:${groupKey}`
+        )
+      ) {
+        continue
+      }
       const lines = db
         .prepare(
           `SELECT sp.id, sp.receipt_number, sp.created_at, sp.created_by, sp.print_count, sp.payment_method,
@@ -670,9 +844,10 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
            WHERE sp.deleted = 0 AND sp.student_id = ? AND sp.payment_type = ?
              AND sp.amount = ? AND sp.payment_date = ?
              AND (sp.month IS ? OR sp.month = ?)
-           ORDER BY sp.created_at ASC, sp.id ASC`
+             AND COALESCE(LOWER(TRIM(sp.description)), '') = ?
+           ORDER BY COALESCE(sp.print_count, 0) DESC, sp.created_at ASC, sp.id ASC`
         )
-        .all(g.student_id, g.payment_type, g.amount, g.payment_date, g.month, g.month) as Array<{
+        .all(g.student_id, g.payment_type, g.amount, g.payment_date, g.month, g.month, g.desc_norm) as Array<{
         id: string
         receipt_number: string | null
         created_at: string
@@ -691,48 +866,49 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       const spreadSec = times.length >= 2 ? (Math.max(...times) - Math.min(...times)) / 1000 : Infinity
       const sameCreator = creators.size === 1
       const highConfidence = onceTypes.has(g.payment_type) && sameCreator && spreadSec <= 120
-      // « Certain à 100% » : sous-ensemble strict de highConfidence, unifiable sans risque.
-      // Aucun reçu papier distinct imprimé sur les plus récents + même mode + même description
-      // + journée non scellée (Ticket Z). Soft-delete réversible, reçu d'origine préservé.
       const allNewerUnprinted = newer.every((l) => (l.print_count || 0) === 0)
       const methods = new Set(lines.map((l) => (l.payment_method || '').trim()))
       const descs = new Set(lines.map((l) => (l.description || '').trim().toLowerCase()))
-      const dayLock = CashJournalRepository.closureLockForDate(g.payment_date)
-      const certain =
-        highConfidence && allNewerUnprinted && methods.size === 1 && descs.size === 1 && !dayLock.locked
+      const certain = allNewerUnprinted && methods.size === 1 && descs.size === 1
       const name = `${oldest.last_name || ''} ${oldest.first_name || ''}`.trim() || `Élève ${g.student_id.slice(0, 8)}`
+      const descLabel = oldest.description ? ` · ${oldest.description}` : ''
+
       findings.push({
-        id: `duplicate_candidate:${g.student_id}:${g.payment_type}:${g.payment_date}:${g.amount}:${g.month || 'null'}`,
+        id: `duplicate_candidate:${groupKey}`,
         category: 'duplicate_candidate',
-        classification: 'decision',
+        classification: certain ? 'auto' : 'decision',
         severity: 'high',
-        title: `Candidat doublon — ${name} (${g.payment_type}, ${g.amount.toLocaleString('fr-FR')} Ar, ${g.payment_date})`,
-        detail: `${g.c} écritures identiques (élève, type, montant, date${g.month ? `, mois ${g.month}` : ''}). Reçus : ${lines.map((l) => l.receipt_number || 'sans').join(', ')}. Créateurs : ${[...creators].join(', ') || 'inconnu'}. Écart de création : ${Number.isFinite(spreadSec) ? Math.round(spreadSec) + ' s' : 'inconnu'}.`,
+        title: `Doublon${certain ? ' certain' : ' potentiel'} — ${name} (${g.payment_type}${descLabel}, ${g.amount.toLocaleString('fr-FR')} Ar, ${g.payment_date})`,
+        detail: `${g.c} écritures identiques (même élève, type, motif/article, montant, date${g.month ? `, mois ${g.month}` : ''}). Reçus : ${lines.map((l) => l.receipt_number || 'sans').join(', ')}.`,
         recommendation: certain
-          ? `DOUBLON CERTAIN : type unique par période, même caissier, mêmes secondes, même mode et libellé, et aucun reçu papier imprimé sur les plus récents. Unification automatique possible (soft-delete réversible du plus récent, reçu d'origine préservé, tracé). Journée non scellée.`
-          : highConfidence
-            ? `Fort indice de doublon : type unique par période, même caissier, créations à quelques secondes. Confirmer « garder l'ancien » (le plus récent sera archivé, reçu d'origine préservé). Vérifiez qu'aucun reçu papier distinct n'a été remis.`
-            : `AMBIGU — ne pas fusionner par défaut. Plusieurs articles d'uniforme au même prix le même jour, ou créateurs/heures différents, peuvent être légitimes. Examinez les articles et les heures avant de décider « garder l'ancien » ou « garder les deux ».`,
+          ? `DOUBLON SÛR : mêmes élève, motif/article, montant et date, et les écritures en trop n'ont pas été imprimées. L'original (${oldest.receipt_number || oldest.id.slice(0, 8)}) est conservé et le surplus archivé sans perte.`
+          : `ATTENTION : au moins deux reçus ont déjà été imprimés pour ce doublon. Ouvrez la fiche de l'élève pour vérifier s'il s'agit de 2 paiements distincts (ex. 2 carnets/tenues) avant d'archiver ou de garder les deux.`,
         action: 'resolve_duplicate_candidate',
         params: {
           studentId: g.student_id,
+          groupKey,
           keepId: oldest.id,
           duplicateIds: newer.map((l) => l.id),
-          confidence: highConfidence ? 'high' : 'low',
-          certain
+          confidence: highConfidence || certain ? 'high' : 'low',
+          certain,
+          ...(certain ? { decision: 'keep_old', confirmPrinted: false } : {})
         },
         affectedCount: g.c,
         amountImpact: g.amount * (g.c - 1),
         evidence: {
-          confidence: highConfidence ? 'high' : 'low',
+          studentId: g.student_id,
+          studentName: name,
+          confidence: highConfidence || certain ? 'high' : 'low',
           certain,
           paymentType: g.payment_type,
+          description: oldest.description || '',
           month: g.month,
           amount: g.amount,
           date: g.payment_date,
           lines: lines.map((l) => ({
             id: l.id,
             receipt: l.receipt_number || '',
+            description: l.description || '',
             createdAt: l.created_at,
             createdBy: l.created_by || '',
             printCount: l.print_count || 0,
@@ -745,51 +921,85 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     console.warn('[Remediation] duplicate candidate scan failed:', e)
   }
 
-  // --- G. Reçus manquants / non conformes / année incohérente (classe C) ---
+  // --- G. Reçus manquants / non conformes (accepte REC-YYYYstart et REC-YYYYend d'un même exercice scolaire) ---
   try {
-    const missing = db
+    const activeReceiptRows = db
       .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments WHERE deleted = 0 AND (receipt_number IS NULL OR receipt_number = '')`
+        `SELECT sp.id, sp.student_id, sp.receipt_number, sp.payment_date, sp.school_year,
+                sp.payment_type, sp.amount, sp.print_count, s.first_name, s.last_name, s.class
+         FROM student_payments sp
+         JOIN students s ON s.id = sp.student_id AND s.deleted = 0
+         WHERE sp.deleted = 0
+         ORDER BY sp.payment_date DESC`
       )
-      .get() as { c: number }
-    const nonconf = db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments
-         WHERE deleted = 0 AND receipt_number IS NOT NULL AND receipt_number != ''
-           AND receipt_number NOT GLOB 'REC-[0-9][0-9][0-9][0-9]-C*-[0-9][0-9][0-9][0-9][0-9]'`
-      )
-      .get() as { c: number }
-    const yearmis = db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments
-         WHERE deleted = 0 AND receipt_number GLOB 'REC-[0-9][0-9][0-9][0-9]-*'
-           AND substr(receipt_number, 5, 4) != substr(payment_date, 1, 4)`
-      )
-      .get() as { c: number }
-    const total = (missing?.c || 0) + (nonconf?.c || 0) + (yearmis?.c || 0)
-    if (total > 0) {
-      const samples = db
-        .prepare(
-          `SELECT id, receipt_number, payment_date FROM student_payments
-           WHERE deleted = 0 AND (
-             receipt_number IS NULL OR receipt_number = ''
-             OR receipt_number NOT GLOB 'REC-[0-9][0-9][0-9][0-9]-C*-[0-9][0-9][0-9][0-9][0-9]'
-             OR (receipt_number GLOB 'REC-[0-9][0-9][0-9][0-9]-*' AND substr(receipt_number, 5, 4) != substr(payment_date, 1, 4))
-           ) LIMIT 8`
-        )
-        .all() as Array<{ id: string; receipt_number: string | null; payment_date: string }>
+      .all() as Array<{
+      id: string
+      student_id: string
+      receipt_number: string | null
+      payment_date: string
+      school_year: string | null
+      payment_type: string
+      amount: number
+      print_count: number | null
+      first_name: string
+      last_name: string
+      class: string | null
+    }>
+
+    const strictReceiptRe = /^REC-(\d{4})-C[A-Z0-9]+-\d{5}$/
+    for (const p of activeReceiptRows) {
+      if (isDecisionRecorded(sharedDecisions, null, `receipt_compliance_ok:${p.id}`, `remediation:receipt_compliance_ok:${p.id}`)) {
+        continue
+      }
+      const rec = (p.receipt_number || '').trim()
+      const pYear = (p.payment_date || '').slice(0, 4)
+      const cleanSy = String(p.school_year || year || '').replace(/['"]/g, '').trim()
+      const [syA, syB] = cleanSy.split('-')
+      let issueReason: string | null = null
+
+      if (!rec) {
+        issueReason = 'Numéro de reçu absent'
+      } else {
+        const m = rec.match(strictReceiptRe)
+        if (!m) {
+          issueReason = `Format hors norme (« ${rec} », attendu REC-AAAA-C<poste>-XXXXX)`
+        } else {
+          const recYear = m[1]
+          const allowedYears = new Set([pYear, syA, syB].filter((y) => y && /^\d{4}$/.test(y)))
+          if (!allowedYears.has(recYear)) {
+            issueReason = `Année du reçu (${recYear}) incohérente avec l'exercice ${cleanSy || pYear}`
+          }
+        }
+      }
+
+      if (!issueReason) continue
+      const studentName = `${p.last_name || ''} ${p.first_name || ''}`.trim()
       findings.push({
-        id: 'receipt_compliance',
+        id: `receipt_compliance:${p.id}`,
         category: 'receipt_compliance',
         classification: 'decision',
         severity: 'medium',
-        title: `Conformité des reçus : ${missing?.c || 0} manquant(s), ${nonconf?.c || 0} non conforme(s), ${yearmis?.c || 0} année incohérente(s)`,
-        detail: `Des paiements actifs ont un reçu absent, un format hors norme (legacy sans poste), ou une année de reçu différente de l'année de la date de paiement.`,
-        recommendation: `Examiner dans la Traçabilité (Finance) au cas par cas. La norme est REC-AAAA-C<poste>-XXXXX. Aucune renumérotation automatique : un reçu déjà remis est un document légal. Décision humaine par écriture.`,
-        action: 'review_only',
-        params: {},
-        affectedCount: total,
-        evidence: { missing: missing?.c || 0, nonconforming: nonconf?.c || 0, yearMismatch: yearmis?.c || 0, samples }
+        title: `Reçu non conforme — ${studentName} (${rec || 'sans numéro'})`,
+        detail: `${issueReason}. Paiement ${p.payment_type} de ${(p.amount || 0).toLocaleString('fr-FR')} Ar le ${p.payment_date} (classe ${p.class || 'N/A'}).`,
+        recommendation: (p.print_count || 0) > 0
+          ? `Ce reçu a déjà été imprimé (${p.print_count}×). Si le parent possède le papier, cliquez sur « Conserver tel quel » pour valider ce reçu.`
+          : `Reçu jamais imprimé : vous pouvez générer un numéro normalisé (l'ancien sera gardé en référence) ou cliquer sur « Conserver tel quel ».`,
+        action: 'resolve_receipt_compliance',
+        params: { paymentId: p.id, studentId: p.student_id, receiptNumber: rec, printCount: p.print_count || 0 },
+        affectedCount: 1,
+        amountImpact: p.amount || 0,
+        evidence: {
+          paymentId: p.id,
+          studentId: p.student_id,
+          studentName,
+          className: p.class || '',
+          receiptNumber: rec,
+          paymentDate: p.payment_date,
+          paymentType: p.payment_type,
+          amount: p.amount || 0,
+          printCount: p.print_count || 0,
+          reason: issueReason
+        }
       })
     }
   } catch (e) {
@@ -841,30 +1051,101 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       student_class: string | null
       student_matricule: string | null
     }>
+    const allActiveForNameMatch = db
+      .prepare('SELECT id, first_name, last_name, class, registration_number FROM students WHERE deleted = 0')
+      .all() as Array<{ id: string; first_name: string; last_name: string; class: string | null; registration_number: string | null }>
+
     for (const j of orphanJournals) {
-      const studentName = `${j.student_last_name || ''} ${j.student_first_name || ''}`.trim()
+      if (isDecisionRecorded(sharedDecisions, null, `orphan_journal_review:${j.id}`, `remediation:orphan_journal_review:${j.id}`)) {
+        continue
+      }
+      let resolvedStudentId = j.resolved_student_id || j.related_student_id || ''
+      let studentName = `${j.student_last_name || ''} ${j.student_first_name || ''}`.trim()
+      let studentClass = j.student_class || ''
+      let studentMatricule = j.student_matricule || ''
+
+      // Fallback par nom extrait du libellé « ... — NOM Prénom » si related_student_id est vide
+      if (!resolvedStudentId && j.description && j.description.includes('—')) {
+        const trailingName = normalizeName(j.description.split('—').slice(-1)[0])
+        if (trailingName.length >= 4) {
+          const hit = allActiveForNameMatch.find(
+            (st) => normalizeName(`${st.last_name || ''} ${st.first_name || ''}`) === trailingName
+          )
+          if (hit) {
+            resolvedStudentId = hit.id
+            studentName = `${hit.last_name || ''} ${hit.first_name || ''}`.trim()
+            studentClass = hit.class || ''
+            studentMatricule = hit.registration_number || ''
+          }
+        }
+      }
+
+      // Vérifie si l'élève possède DÉJÀ un paiement actif équivalent (évite toute perte comme tout doublon)
+      let alreadyCovered = false
+      let coveringReceipt = ''
+      let coveringDate = ''
+      let coveringType = ''
+      if (resolvedStudentId) {
+        const monthMatch = (j.description || '').match(/\((\d{4}-\d{2})\)/)
+        const targetMonth = j.linked_payment_month || (monthMatch ? monthMatch[1] : null)
+        const actPmts = db
+          .prepare(
+            `SELECT id, payment_type, month, amount, payment_date, receipt_number, description
+             FROM student_payments WHERE student_id = ? AND deleted = 0 AND amount = ?`
+          )
+          .all(resolvedStudentId, j.amount || 0) as Array<{
+          id: string
+          payment_type: string
+          month: string | null
+          amount: number
+          payment_date: string
+          receipt_number: string | null
+          description: string | null
+        }>
+        const descLow = (j.description || '').toLowerCase()
+        const match = actPmts.find((ap) => {
+          if (j.linked_payment_type && ap.payment_type !== j.linked_payment_type) return false
+          if (targetMonth && ap.month !== targetMonth) return false
+          if (!j.linked_payment_type && ap.payment_type === 'uniform' && descLow.includes('(')) {
+            const inner = descLow.slice(descLow.indexOf('(') + 1, descLow.indexOf(')')).trim()
+            if (inner && ap.description && !ap.description.toLowerCase().includes(inner)) return false
+          }
+          return true
+        })
+        if (match) {
+          alreadyCovered = true
+          coveringReceipt = match.receipt_number || match.id.slice(0, 8)
+          coveringDate = match.payment_date
+          coveringType = match.payment_type
+        }
+      }
+
       const parentDeleted = Boolean(j.linked_payment_exists && j.linked_payment_deleted === 1)
       const deletedDate = j.linked_payment_updated_at ? j.linked_payment_updated_at.slice(0, 10) : ''
       const causeLabel = parentDeleted
         ? `Le paiement lié a été supprimé${deletedDate ? ` le ${deletedDate}` : ''}, mais son écriture miroir en caisse est restée active.`
         : `Le paiement référencé (${j.related_payment_id.slice(0, 12)}…) est introuvable sur ce poste.`
-      const suggestedReason = parentDeleted
-        ? `Nettoyage écriture caisse résiduelle (paiement d'origine supprimé${deletedDate ? ` le ${deletedDate}` : ''})`
-        : ''
-      const recommendedAction = parentDeleted
-        ? `Archiver cette écriture de caisse résiduelle (le paiement source n'existe plus dans les encaissements actifs). Soft-delete tracé et propagé.`
-        : `Lancer d'abord une synchronisation ou vérifier la Traçabilité avant d'archiver avec un motif d'audit.`
+      const suggestedReason = alreadyCovered
+        ? `Écriture caisse résiduelle — déjà couvert en fiche élève (${coveringReceipt})`
+        : parentDeleted
+          ? `Nettoyage écriture caisse résiduelle (paiement d'origine supprimé${deletedDate ? ` le ${deletedDate}` : ''})`
+          : ''
+      const recommendedAction = alreadyCovered
+        ? `L'élève a DÉJÀ ce paiement dans sa fiche (${coveringReceipt} du ${coveringDate}). Archiver cette ligne de caisse ne fait perdre aucun paiement et évite le doublon.`
+        : resolvedStudentId
+          ? `ATTENTION : aucun paiement actif équivalent trouvé sur la fiche de ${studentName} ! Ouvrez sa fiche paiements pour vérifier, puis choisissez soit « Recréer le paiement lié » (si le parent a bien payé), soit « Archiver » (si c'était une annulation).`
+          : `Élève non retrouvé automatiquement : vérifiez dans la Traçabilité avant d'archiver avec un motif d'audit.`
 
       findings.push({
         id: `orphan_journal:${j.id}`,
         category: 'orphan_journal',
         classification: 'decision',
-        severity: 'medium',
+        severity: alreadyCovered ? 'low' : 'high',
         title: `Journal orphelin — ${j.receipt_number || j.id.slice(0, 8)}${studentName ? ` · ${studentName}` : ''} (${(j.amount || 0).toLocaleString('fr-FR')} Ar)`,
-        detail: `${causeLabel}${j.description ? ` Motif caisse : « ${j.description} ».` : ''} Date : ${j.transaction_date} · Caissier : ${j.created_by || 'inconnu'}.`,
+        detail: `${causeLabel}${j.description ? ` Motif : « ${j.description} ».` : ''} Date : ${j.transaction_date} · Caissier : ${j.created_by || 'inconnu'}.`,
         recommendation: recommendedAction,
         action: 'resolve_orphan_journal',
-        params: { journalId: j.id, suggestedReason },
+        params: { journalId: j.id, studentId: resolvedStudentId, suggestedReason, alreadyCovered },
         affectedCount: 1,
         amountImpact: j.amount || 0,
         evidence: {
@@ -873,10 +1154,10 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
           amount: j.amount,
           date: j.transaction_date,
           relatedPaymentId: j.related_payment_id,
-          relatedStudentId: j.resolved_student_id || j.related_student_id || '',
+          relatedStudentId: resolvedStudentId,
           studentName: studentName || 'Non renseigné',
-          studentClass: j.student_class || '',
-          studentMatricule: j.student_matricule || '',
+          studentClass,
+          studentMatricule,
           createdBy: j.created_by || '',
           description: j.description || '',
           category: j.category || '',
@@ -885,6 +1166,10 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
           parentDeletedDate: deletedDate,
           parentType: j.linked_payment_type || '',
           parentMonth: j.linked_payment_month || '',
+          alreadyCovered,
+          coveringReceipt,
+          coveringDate,
+          coveringType,
           causeLabel,
           recommendedAction
         }
@@ -894,30 +1179,68 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     console.warn('[Remediation] orphan journal scan failed:', e)
   }
 
-  // --- I. Montants anormaux (classe E) — informationnel ---
+  // --- I. Montants anormaux (classe E) — détaillés et actionnables ---
   try {
-    const neg = db
-      .prepare(`SELECT COUNT(*) AS c FROM student_payments WHERE deleted = 0 AND amount < 0`)
-      .get() as { c: number }
-    const zero = db
+    const abRows = db
       .prepare(
-        `SELECT COUNT(*) AS c FROM student_payments
-         WHERE deleted = 0 AND amount = 0 AND (payment_method IS NULL OR payment_method != 'discount')`
+        `SELECT sp.id, sp.student_id, sp.amount, sp.payment_method, sp.payment_type,
+                sp.payment_date, sp.month, sp.receipt_number, sp.description,
+                s.first_name, s.last_name, s.class
+         FROM student_payments sp
+         JOIN students s ON s.id = sp.student_id AND s.deleted = 0
+         WHERE sp.deleted = 0 AND (
+           sp.amount < 0 OR (sp.amount = 0 AND (sp.payment_method IS NULL OR sp.payment_method != 'discount'))
+         )
+         ORDER BY sp.payment_date DESC`
       )
-      .get() as { c: number }
-    if ((neg?.c || 0) + (zero?.c || 0) > 0) {
+      .all() as Array<{
+      id: string
+      student_id: string
+      amount: number
+      payment_method: string | null
+      payment_type: string
+      payment_date: string
+      month: string | null
+      receipt_number: string | null
+      description: string | null
+      first_name: string
+      last_name: string
+      class: string | null
+    }>
+
+    for (const r of abRows) {
+      if (isDecisionRecorded(sharedDecisions, null, `abnormal_amount_ok:${r.id}`, `remediation:abnormal_amount_ok:${r.id}`)) {
+        continue
+      }
+      const studentName = `${r.last_name || ''} ${r.first_name || ''}`.trim()
+      const isZeroCash = Number(r.amount) === 0
       findings.push({
-        id: 'abnormal_amounts',
+        id: `abnormal_amount:${r.id}`,
         category: 'abnormal_amount',
         classification: 'decision',
         severity: 'medium',
-        title: `Montants anormaux : ${neg?.c || 0} négatif(s), ${zero?.c || 0} nul(s) hors remise`,
-        detail: `Des paiements actifs ont un montant négatif, ou nul sans méthode 'discount'. Une remise légitime peut être à 0 Ar ; les autres cas méritent contrôle.`,
-        recommendation: `Contrôler dans la Traçabilité au cas par cas (erreur de saisie, remboursement, remise). Aucune correction automatique.`,
-        action: 'review_only',
-        params: {},
-        affectedCount: (neg?.c || 0) + (zero?.c || 0),
-        evidence: { negative: neg?.c || 0, zeroNonDiscount: zero?.c || 0 }
+        title: `Montant ${isZeroCash ? 'à 0 Ar hors remise' : 'négatif'} — ${studentName} (${r.payment_type})`,
+        detail: `Paiement de ${(r.amount || 0).toLocaleString('fr-FR')} Ar enregistré en mode « ${r.payment_method || 'non défini'} » le ${r.payment_date} (${r.receipt_number || 'sans reçu'}, classe ${r.class || 'N/A'}).`,
+        recommendation: isZeroCash
+          ? `Si l'élève bénéficiait d'une gratuité / remise à 0 Ar, cliquez sur « Passer en Remise » (method = discount). Sinon ouvrez sa fiche ou archivez l'erreur.`
+          : `Un montant négatif mérite vérification sur la fiche de l'élève : archivez si c'est une erreur ou conservez si remboursement assumé.`,
+        action: 'resolve_abnormal_amount',
+        params: { paymentId: r.id, studentId: r.student_id, isZeroCash },
+        affectedCount: 1,
+        amountImpact: Math.abs(Number(r.amount || 0)),
+        evidence: {
+          paymentId: r.id,
+          studentId: r.student_id,
+          studentName,
+          className: r.class || '',
+          amount: Number(r.amount || 0),
+          paymentMethod: r.payment_method || '',
+          paymentType: r.payment_type,
+          paymentDate: r.payment_date,
+          month: r.month || '',
+          receiptNumber: r.receipt_number || '',
+          description: r.description || ''
+        }
       })
     }
   } catch (e) {
@@ -934,6 +1257,16 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
       )
       .all() as Array<{ student_id: string; sy: string; c: number }>
     for (const g of dupFees) {
+      if (
+        isDecisionRecorded(
+          sharedDecisions,
+          null,
+          `fee_duplicate_keep_both:${g.student_id}:${g.sy}`,
+          undefined
+        )
+      ) {
+        continue
+      }
       const rows = db
         .prepare(
           `SELECT f.id, f.created_at, f.monthly_tuition, f.class_name, s.first_name, s.last_name
@@ -1247,27 +1580,31 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
         evidence: { station: dc.station_code, date: dc.d, cashier: dc.cashier_username || '', count: dc.c }
       })
     }
-    const missingClosure = db
+    // On ignore les anciennes journées antérieures au 2026-12-01 (avant déploiement strict Ticket Z).
+    const missingDates = db
       .prepare(
-        `SELECT COUNT(*) AS c FROM (
+        `SELECT p.d FROM (
            SELECT DISTINCT substr(payment_date, 1, 10) AS d FROM student_payments WHERE deleted = 0
          ) p
-         WHERE NOT EXISTS (SELECT 1 FROM cash_closures cc WHERE date(cc.closure_date) = p.d)`
+         WHERE p.d >= '2026-12-01'
+           AND NOT EXISTS (SELECT 1 FROM cash_closures cc WHERE date(cc.closure_date) = p.d)
+         ORDER BY p.d DESC`
       )
-      .get() as { c: number }
-    if ((missingClosure?.c || 0) > 0) {
+      .all() as Array<{ d: string }>
+    if (missingDates.length > 0) {
+      const datesList = missingDates.map((r) => r.d)
       findings.push({
         id: 'missing_closures',
         category: 'missing_closure',
         classification: 'decision',
         severity: 'low',
-        title: `Journées avec paiements sans clôture : ${missingClosure.c}`,
-        detail: `${missingClosure.c} journée(s) comportent des paiements actifs mais aucune clôture de caisse (tous postes confondus).`,
-        recommendation: `Vérifier le processus de clôture journalière par poste/compte dans le module Caisse. Informationnel : aucune action automatique.`,
+        title: `Journées récentes sans clôture : ${missingDates.length} (${datesList.slice(0, 4).join(', ')}${datesList.length > 4 ? '…' : ''})`,
+        detail: `Depuis le 01/12/2026, ${missingDates.length} journée(s) comportent des encaissements sans clôture Ticket Z enregistrée : ${datesList.join(', ')}.`,
+        recommendation: `Pensez à faire la clôture journalière dans Caisse → Clôture (Ticket Z) en fin de journée pour sceller ces encaissements.`,
         action: 'review_only',
-        params: {},
-        affectedCount: missingClosure.c,
-        evidence: { count: missingClosure.c }
+        params: { targetPath: '/finance' },
+        affectedCount: missingDates.length,
+        evidence: { count: missingDates.length, dates: datesList }
       })
     }
   } catch (e) {
@@ -1438,7 +1775,9 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
 
     const monthPattern = /^\d{4}-\d{2}$/
     for (const p of allActivePayments) {
-      if (ignoredPayments.has(p.id)) continue
+      if (isDecisionRecorded(sharedDecisions, ignoredPayments, `wrong_school_year_keep:${p.id}`, `remediation:wrong_school_year_keep:${p.id}`)) {
+        continue
+      }
       const cleanSy = String(p.school_year || '').replace(/['"]/g, '').trim()
       const pDate = String(p.payment_date || '').slice(0, 10)
       let issueReason: string | null = null
@@ -1645,7 +1984,9 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     for (const cg of candidateGroups) {
       const sortedIds = cg.members.map((m) => m.id).sort()
       const pairKey = sortedIds.join('|')
-      if (ignoredDupKeys.has(pairKey)) continue
+      if (isDecisionRecorded(sharedDecisions, ignoredDupKeys, `student_dup_keep_both:${pairKey}`, `remediation:student_dup_keep_both:${pairKey}`)) {
+        continue
+      }
 
       // Sort members by payment count DESC, then oldest created_at ASC
       const enriched = cg.members
@@ -1697,6 +2038,123 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     }
   } catch (e) {
     console.warn('[Remediation] student duplicate scan failed:', e)
+  }
+
+  // --- Q. Rapprochement liste physique officielle PASCOMA (uniquement 2026-2027) ---
+  if (year === '2026-2027') {
+    try {
+      const pascomaPrep = PASCOMA_27_STUDENTS.map((p) => {
+        const pn = normalizeName(p.name)
+        return {
+          ...p,
+          pn,
+          toks: new Set(pn.split(' ').filter(Boolean)),
+          clsNorm: normClassCompact(p.className)
+        }
+      })
+      const activeForPascoma = db
+        .prepare(
+          `SELECT s.id, s.registration_number, s.last_name, s.first_name, s.class,
+                  s.date_of_birth, s.created_at,
+                  (SELECT COUNT(*) FROM student_payments p WHERE p.student_id = s.id AND p.deleted = 0) AS pmt_cnt,
+                  (SELECT COALESCE(SUM(p.amount), 0) FROM student_payments p WHERE p.student_id = s.id AND p.deleted = 0) AS pmt_tot,
+                  (SELECT MAX(substr(p.payment_date, 1, 10)) FROM student_payments p WHERE p.student_id = s.id AND p.deleted = 0) AS last_pmt
+           FROM students s
+           WHERE s.deleted = 0
+             AND (s.departure_date IS NULL OR TRIM(s.departure_date) = '')
+             AND substr(COALESCE(s.created_at, '2026-01-01'), 1, 10) <= '2026-09-15'
+           ORDER BY last_pmt ASC, s.last_name ASC`
+        )
+        .all() as Array<{
+        id: string
+        registration_number: string | null
+        last_name: string | null
+        first_name: string | null
+        class: string | null
+        date_of_birth: string | null
+        created_at: string | null
+        pmt_cnt: number
+        pmt_tot: number
+        last_pmt: string | null
+      }>
+
+      for (const s of activeForPascoma) {
+        if (
+          isDecisionRecorded(
+            sharedDecisions,
+            null,
+            `pascoma_present:${s.id}`,
+            `remediation:pascoma_present:${s.id}`
+          )
+        ) {
+          continue
+        }
+        const fullName = `${s.last_name || ''} ${s.first_name || ''}`.trim()
+        const fn = normalizeName(fullName)
+        const sToks = new Set(fn.split(' ').filter(Boolean))
+        const sDob = (s.date_of_birth || '').slice(0, 10)
+        const sCls = normClassCompact(s.class)
+
+        let bestScore = 0
+        let bestEntry: (typeof pascomaPrep)[number] | null = null
+        for (const p of pascomaPrep) {
+          let inter = 0
+          for (const t of sToks) if (p.toks.has(t)) inter++
+          const tokRatio = inter / Math.max(sToks.size, p.toks.size, 1)
+          const triRatio = trigramSim(fn, p.pn)
+          const nameSc = Math.max(tokRatio, triRatio)
+          const dobBonus = sDob && p.dob === sDob ? 0.3 : 0
+          const clsBonus = sCls && p.clsNorm === sCls ? 0.08 : 0
+          const total = nameSc + dobBonus + clsBonus
+          if (total > bestScore) {
+            bestScore = total
+            bestEntry = p
+          }
+        }
+
+        if (bestScore >= 0.65) continue
+
+        const hasRecentPay = Boolean(s.last_pmt && s.last_pmt >= '2026-10-01')
+        const suggestedDep = s.last_pmt && s.last_pmt >= '2026-07-01' ? s.last_pmt : '2026-09-30'
+
+        findings.push({
+          id: `pascoma_candidate:${s.id}`,
+          category: 'pascoma_reconciliation',
+          classification: 'decision',
+          severity: hasRecentPay ? 'low' : 'medium',
+          title: `Vérification présence (PASCOMA) — ${fullName} (${s.class || '?'})`,
+          detail: `Non retrouvé exactement sur la liste physique PASCOMA (sept. 2026). Paiements : ${s.pmt_cnt} (${(s.pmt_tot || 0).toLocaleString('fr-FR')} Ar${s.last_pmt ? `, dernier le ${s.last_pmt}` : ''}).${bestEntry && bestScore >= 0.35 ? ` Nom proche sur PASCOMA : #${bestEntry.num} « ${bestEntry.name} » (${bestEntry.className}).` : ''}`,
+          recommendation: hasRecentPay
+            ? `Cet élève a payé récemment (${s.last_pmt}) : il est probablement présent à l'école sous une orthographe différente dans PASCOMA. Vérifiez sa fiche puis cliquez sur « Confirmer présent ».`
+            : `Aucun paiement récent après septembre et absent de la liste physique. S'il a quitté l'établissement, cliquez sur « Marquer Quitté » (retiré des alertes sur tous les PC).`,
+          action: 'resolve_pascoma_candidate',
+          params: {
+            studentId: s.id,
+            suggestedDepartureDate: suggestedDep
+          },
+          affectedCount: 1,
+          amountImpact: s.pmt_tot || 0,
+          evidence: {
+            studentId: s.id,
+            studentName: fullName,
+            registrationNumber: s.registration_number || '',
+            className: s.class || '',
+            dob: sDob,
+            paymentCount: s.pmt_cnt || 0,
+            paymentTotal: s.pmt_tot || 0,
+            lastPaymentDate: s.last_pmt || '',
+            hasRecentPay,
+            suggestedDepartureDate: suggestedDep,
+            closestPascomaName: bestEntry && bestScore >= 0.3 ? bestEntry.name : '',
+            closestPascomaClass: bestEntry && bestScore >= 0.3 ? bestEntry.className : '',
+            closestPascomaNum: bestEntry && bestScore >= 0.3 ? bestEntry.num : 0,
+            closestPascomaDob: bestEntry && bestScore >= 0.3 ? bestEntry.dob : ''
+          }
+        })
+      }
+    } catch (e) {
+      console.warn('[Remediation] PASCOMA reconciliation scan failed:', e)
+    }
   }
 
   const autoCount = findings.filter((f) => f.classification === 'auto').length
@@ -1948,8 +2406,9 @@ export async function applyRemediation(
         if (!fee) return { success: false, error: 'Fiche de frais introuvable ou supprimée.' }
 
         if (decision === 'keep') {
-          trace(`remediation:fee_keep:${feeId}`, { monthly_tuition: fee.monthly_tuition }, { keptAt: nowIso }, user)
-          return { success: true, message: 'Tarif actuel conservé (décision tracée).' }
+          recordDecision(`fee_keep:${feeId}`, 'keep', user, { monthly_tuition: fee.monthly_tuition }, { keptAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after fee keep:', e))
+          return { success: true, message: 'Tarif actuel conservé et partagé avec tous les postes.' }
         }
 
         const student = db
@@ -2031,13 +2490,10 @@ export async function applyRemediation(
         return { success: false, error: 'Décision attendue : push_tombstone ou resurrect_local.' }
       }
 
-      // --- Collision de reçu (classe A) : conserver OU renuméroter le plus récent ---
-      // Jamais de fusion : ce sont des encaissements distincts. La renumérotation
-      // préserve la référence d'origine (original_receipt_number) et est refusée
-      // si la journée est scellée Z ou si le reçu imprimé n'est pas explicitement confirmé.
+      // --- Collision de reçu (classe A) : conserver OU renuméroter (Option A : non imprimé prioritaire) ---
       case 'resolve_receipt_collision': {
         const decision = String(params.decision || '')
-        const paymentId = String(params.laterPaymentId || '')
+        const paymentId = String(params.targetPaymentId || params.laterPaymentId || '')
         if (!paymentId) return { success: false, error: 'Paiement cible introuvable.' }
         const p = db
           .prepare('SELECT * FROM student_payments WHERE id = ? AND deleted = 0')
@@ -2045,27 +2501,42 @@ export async function applyRemediation(
         if (!p) return { success: false, error: 'Paiement introuvable ou supprimé.' }
 
         if (decision === 'keep_both') {
-          trace(`remediation:collision_keep:${p.receipt_number}`, { receipt_number: p.receipt_number }, { keptBothAt: nowIso }, user)
-          return { success: true, message: 'Collision conservée telle quel : les deux reçus (documents légaux) sont préservés.' }
+          recordDecision(`collision_keep:${p.receipt_number}`, 'keep_both', user, { receipt_number: p.receipt_number }, { keptBothAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after collision keep:', e))
+          return { success: true, message: 'Collision conservée telle quel : les deux reçus (documents légaux) sont préservés et partagés entre les postes.' }
         }
-        if (decision !== 'renumber_later') {
-          return { success: false, error: 'Décision attendue : renumber_later ou keep_both.' }
+        if (decision !== 'renumber_later' && decision !== 'renumber_target') {
+          return { success: false, error: 'Décision attendue : renumber_target, renumber_later ou keep_both.' }
         }
         const lock = CashJournalRepository.closureLockForDate(p.payment_date, p.receipt_number)
         if (!bypassZ && lock.locked) {
-          return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+          return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Activez « Outrepasser le Ticket Z » pour continuer.` }
         }
         const sealed = sealedClosureLabel(p.student_id, bypassZ)
         if (sealed) {
-          return { success: false, error: `Journée scellée par Ticket Z (${sealed}). Déverrouillage formel requis.` }
+          return { success: false, error: `Journée scellée par Ticket Z (${sealed}). Activez « Outrepasser le Ticket Z » pour continuer.` }
         }
         if ((p.print_count || 0) > 0 && !params.confirmPrinted) {
           return { success: false, error: "Ce reçu a déjà été imprimé (document légal détenu par le parent). Une renumérotation exige une confirmation explicite (confirmPrinted) et préserve la référence d'origine." }
         }
+        try {
+          PaymentRepository.bumpReceiptHighWaterFromLocal()
+        } catch {}
         const oldReceipt = String(p.receipt_number || '')
         const stationMatch = oldReceipt.match(/^REC-\d{4}-([A-Z0-9]+)-/)
         const station = stationMatch ? stationMatch[1] : undefined
-        const newReceipt = PaymentRepository.generateReceiptNumber(p.school_year || undefined, station)
+        let newReceipt = PaymentRepository.generateReceiptNumber(p.school_year || undefined, station)
+        let guard = 0
+        while (
+          newReceipt &&
+          guard < 10 &&
+          (newReceipt === oldReceipt ||
+            db.prepare('SELECT 1 FROM student_payments WHERE receipt_number = ? LIMIT 1').get(newReceipt) ||
+            db.prepare('SELECT 1 FROM cash_journal WHERE receipt_number = ? LIMIT 1').get(newReceipt))
+        ) {
+          newReceipt = PaymentRepository.generateReceiptNumber(p.school_year || undefined, station)
+          guard++
+        }
         if (!newReceipt || newReceipt === oldReceipt) {
           return { success: false, error: 'Impossible de générer un nouveau numéro de reçu distinct.' }
         }
@@ -2117,11 +2588,12 @@ export async function applyRemediation(
 
         if (decision === 'keep') {
           for (const pid of paymentIds) {
-            trace(`remediation:wrong_school_year_keep:${pid}`, null, { keptAt: nowIso }, user)
+            recordDecision(`wrong_school_year_keep:${pid}`, 'keep', user, null, { keptAt: nowIso })
           }
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after year keep:', e))
           return {
             success: true,
-            message: `${paymentIds.length} paiement(s) conservé(s) tel quel (décision tracée).`
+            message: `${paymentIds.length} paiement(s) conservé(s) tel quel (décision partagée avec tous les postes).`
           }
         }
 
@@ -2181,11 +2653,12 @@ export async function applyRemediation(
 
         if (decision === 'keep_both') {
           if (pairKey) {
-            trace(`remediation:student_dup_keep_both:${pairKey}`, null, { keptBothAt: nowIso }, user)
+            recordDecision(`student_dup_keep_both:${pairKey}`, 'keep_both', user, null, { keptBothAt: nowIso })
+            syncWithCloud().catch((e) => console.error('[Remediation] sync after student dup keep_both:', e))
           }
           return {
             success: true,
-            message: 'Les fiches restent séparées (décision mémorisée).'
+            message: 'Les fiches restent séparées (décision mémorisée et partagée sur tous les postes).'
           }
         }
 
@@ -2231,9 +2704,11 @@ export async function applyRemediation(
       case 'resolve_duplicate_candidate': {
         const decision = String(params.decision || '')
         const keepId = String(params.keepId || params.chosenId || '')
+        const groupKey = String(params.groupKey || keepId)
         if (decision === 'keep_both') {
-          trace(`remediation:duplicate_keep_both:${keepId}`, null, { keptBothAt: nowIso }, user)
-          return { success: true, message: 'Les écritures sont conservées (décision tracée, aucune donnée modifiée).' }
+          recordDecision(`duplicate_keep_both:${groupKey}`, 'keep_both', user, { keepId }, { keptBothAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after dup keep_both:', e))
+          return { success: true, message: 'Les écritures sont conservées (décision mémorisée et partagée sur tous les postes).' }
         }
         if (decision !== 'keep_old' && decision !== 'keep_chosen') {
           return { success: false, error: 'Décision attendue : keep_old, keep_chosen ou keep_both.' }
@@ -2251,9 +2726,11 @@ export async function applyRemediation(
           .prepare(
             `SELECT id, receipt_number, print_count FROM student_payments
              WHERE deleted = 0 AND student_id = ? AND payment_type = ? AND amount = ? AND payment_date = ?
-               AND (month IS ? OR month = ?) AND id != ?`
+               AND (month IS ? OR month = ?)
+               AND COALESCE(LOWER(TRIM(description)), '') = COALESCE(LOWER(TRIM(?)), '')
+               AND id != ?`
           )
-          .all(keep.student_id, keep.payment_type, keep.amount, keep.payment_date, keep.month, keep.month, keepId) as Array<{
+          .all(keep.student_id, keep.payment_type, keep.amount, keep.payment_date, keep.month, keep.month, keep.description || '', keepId) as Array<{
           id: string
           receipt_number: string | null
           print_count: number | null
@@ -2294,22 +2771,131 @@ export async function applyRemediation(
         }
       }
 
-      // --- Journal orphelin (classe D) : archiver (soft-delete) ou consulter ---
+      // --- Journal orphelin (classe D) : archiver, recréer paiement lié ou marquer consulté ---
       case 'resolve_orphan_journal': {
         const decision = String(params.decision || '')
         const journalId = String(params.journalId || '')
         if (!journalId) return { success: false, error: 'Écriture de caisse introuvable.' }
         if (decision === 'review') {
-          trace(`remediation:orphan_journal_review:${journalId}`, null, { reviewedAt: nowIso }, user)
-          return { success: true, message: 'Constat marqué comme consulté (aucune donnée modifiée).' }
+          recordDecision(`orphan_journal_review:${journalId}`, 'review', user, null, { reviewedAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after journal review:', e))
+          return { success: true, message: 'Constat marqué comme consulté et partagé entre les postes.' }
         }
-        if (decision !== 'archive') return { success: false, error: 'Décision attendue : archive ou review.' }
-        const reason = String(params.reason || '').trim()
-        if (!reason) return { success: false, error: "Un motif d'archivage est requis pour l'audit." }
+
         const j = db
           .prepare('SELECT * FROM cash_journal WHERE id = ? AND deleted = 0')
           .get(journalId) as Record<string, any> | undefined
         if (!j) return { success: false, error: 'Écriture de caisse introuvable ou supprimée.' }
+
+        if (decision === 'recreate_payment') {
+          let studentId = String(params.studentId || j.related_student_id || '')
+          if (!studentId && j.description && String(j.description).includes('—')) {
+            const trailing = normalizeName(String(j.description).split('—').slice(-1)[0])
+            const allSt = db.prepare('SELECT id, first_name, last_name FROM students WHERE deleted = 0').all() as Array<{
+              id: string
+              first_name: string
+              last_name: string
+            }>
+            const hit = allSt.find((st) => normalizeName(`${st.last_name} ${st.first_name}`) === trailing)
+            if (hit) studentId = hit.id
+          }
+          if (!studentId) {
+            return { success: false, error: 'Impossible de déterminer l’élève cible pour recréer ce paiement.' }
+          }
+          const stExists = db.prepare('SELECT id FROM students WHERE id = ? AND deleted = 0').get(studentId)
+          if (!stExists) return { success: false, error: "L'élève cible est introuvable ou supprimé." }
+          const lock = CashJournalRepository.closureLockForDate(j.transaction_date, j.receipt_number)
+          if (!bypassZ && lock.locked) {
+            return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+          }
+
+          const linkedId = j.related_payment_id ? String(j.related_payment_id) : ''
+          const existingDeleted = linkedId
+            ? (db.prepare('SELECT * FROM student_payments WHERE id = ?').get(linkedId) as Record<string, any> | undefined)
+            : undefined
+
+          let finalPaymentId = linkedId || randomUUID()
+          const sy = currentSchoolYear()
+          const descLow = String(j.description || '').toLowerCase()
+          const catLow = String(j.category || '').toLowerCase()
+          const inferredType = existingDeleted?.payment_type
+            ? existingDeleted.payment_type
+            : catLow.includes('uniform') || descLow.includes('uniform') || descLow.includes('carnet')
+              ? 'uniform'
+              : catLow.includes('transport') || descLow.includes('transport')
+                ? 'bus'
+                : catLow.includes('cantine') || descLow.includes('cantine')
+                  ? 'canteen'
+                  : catLow.includes('fram') || descLow.includes('fram')
+                    ? 'fram'
+                    : catLow.includes('réinscription') || descLow.includes('réinscription')
+                      ? 'reenrollment'
+                      : catLow.includes('inscription') || descLow.includes('inscription')
+                        ? 'enrollment'
+                        : descLow.includes('écolage') || descLow.includes('ecolage')
+                          ? 'tuition'
+                          : 'other'
+          const mMatch = String(j.description || '').match(/\((\d{4}-\d{2})\)/)
+          const inferredMonth = existingDeleted?.month ?? (mMatch ? mMatch[1] : null)
+          const itemDetailMatch = String(j.description || '').match(/\(([^)]+)\)\s*—/)
+          const inferredDesc = existingDeleted?.description || (inferredType === 'uniform' && itemDetailMatch ? itemDetailMatch[1] : j.description || null)
+
+          db.transaction(() => {
+            if (existingDeleted) {
+              db.prepare(
+                `UPDATE student_payments
+                 SET deleted = 0, student_id = ?, sync_status = 'pending', updated_at = ?
+                 WHERE id = ?`
+              ).run(studentId, nowIso, finalPaymentId)
+              const restored = db.prepare('SELECT * FROM student_payments WHERE id = ?').get(finalPaymentId)
+              addToSyncQueue('student_payments', finalPaymentId, 'update', restored)
+            } else {
+              db.prepare(
+                `INSERT INTO student_payments (
+                  id, student_id, amount, payment_type, payment_date, month, description,
+                  payment_method, receipt_number, school_year, created_by, deleted, sync_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)`
+              ).run(
+                finalPaymentId,
+                studentId,
+                j.amount,
+                inferredType,
+                j.transaction_date,
+                inferredMonth,
+                inferredDesc,
+                j.payment_method || 'cash',
+                j.receipt_number || null,
+                sy,
+                j.created_by || user,
+                nowIso,
+                nowIso
+              )
+              const created = db.prepare('SELECT * FROM student_payments WHERE id = ?').get(finalPaymentId)
+              addToSyncQueue('student_payments', finalPaymentId, 'create', created)
+            }
+            db.prepare(
+              `UPDATE cash_journal SET related_payment_id = ?, related_student_id = ?, sync_status = 'pending', updated_at = ? WHERE id = ?`
+            ).run(finalPaymentId, studentId, nowIso, journalId)
+            const updatedCj = db.prepare('SELECT * FROM cash_journal WHERE id = ?').get(journalId)
+            addToSyncQueue('cash_journal', journalId, 'update', updatedCj)
+          })()
+
+          trace(
+            `remediation:orphan_journal_recreate:${journalId}`,
+            { related_payment_id: j.related_payment_id },
+            { finalPaymentId, studentId, at: nowIso },
+            user
+          )
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after recreate payment:', e))
+          return {
+            success: true,
+            message: 'Paiement lié restauré/recréé sur la fiche de l’élève sans double écriture en caisse.'
+          }
+        }
+
+        if (decision !== 'archive') return { success: false, error: 'Décision attendue : archive, recreate_payment ou review.' }
+        const reason = String(params.reason || '').trim()
+        if (!reason) return { success: false, error: "Un motif d'archivage est requis pour l'audit." }
         const lock = CashJournalRepository.closureLockForDate(j.transaction_date, j.receipt_number)
         if (!bypassZ && lock.locked) {
           return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
@@ -2335,8 +2921,14 @@ export async function applyRemediation(
         const decision = String(params.decision || '')
         const keepId = String(params.keepId || '')
         if (decision === 'keep_both') {
+          const keepRow = db.prepare('SELECT student_id, school_year FROM student_fees WHERE id = ?').get(keepId) as { student_id: string; school_year: string } | undefined
+          const sy = keepRow ? String(keepRow.school_year || '').replace(/['"]/g, '').trim() : ''
+          if (keepRow) {
+            recordDecision(`fee_duplicate_keep_both:${keepRow.student_id}:${sy}`, 'keep_both', user, null, { keepId, keptBothAt: nowIso })
+          }
           trace(`remediation:fee_duplicate_keep_both:${keepId}`, null, { keptBothAt: nowIso }, user)
-          return { success: true, message: 'Les fiches sont conservées (décision tracée).' }
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after dup fee keep:', e))
+          return { success: true, message: 'Les fiches sont conservées (décision partagée entre les postes).' }
         }
         if (decision !== 'keep_old') return { success: false, error: 'Décision attendue : keep_old ou keep_both.' }
         if (!keepId) return { success: false, error: 'Sélectionnez la fiche à conserver.' }
@@ -2749,6 +3341,137 @@ export async function applyRemediation(
         }
 
         return { success: false, error: `Mode d'abonnement inconnu : ${mode}` }
+      }
+
+      // --- Signaux d'audit : confirmer normal (partagé multi-postes) ---
+      case 'resolve_audit_signal': {
+        const paymentId = String(params.paymentId || '')
+        if (!paymentId) return { success: false, error: 'Paiement introuvable.' }
+        recordDecision(`audit_signal_ok:${paymentId}`, 'ok', user, null, { confirmedAt: nowIso })
+        syncWithCloud().catch((e) => console.error('[Remediation] sync after audit signal:', e))
+        return { success: true, message: 'Signal confirmé normal et mémorisé pour tous les postes.' }
+      }
+
+      // --- Conformité reçus : renuméroter aux normes ou valider tel quel ---
+      case 'resolve_receipt_compliance': {
+        const paymentId = String(params.paymentId || '')
+        const decision = String(params.decision || '')
+        if (!paymentId) return { success: false, error: 'Paiement introuvable.' }
+        if (decision === 'keep_ok') {
+          recordDecision(`receipt_compliance_ok:${paymentId}`, 'ok', user, null, { keptAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after receipt keep:', e))
+          return { success: true, message: 'Reçu validé tel quel et mémorisé pour tous les postes.' }
+        }
+        if (decision !== 'renumber') return { success: false, error: 'Décision attendue : renumber ou keep_ok.' }
+        const p = db.prepare('SELECT * FROM student_payments WHERE id = ? AND deleted = 0').get(paymentId) as Record<string, any> | undefined
+        if (!p) return { success: false, error: 'Paiement introuvable.' }
+        if ((p.print_count || 0) > 0 && !params.confirmPrinted) {
+          return { success: false, error: "Ce reçu a déjà été imprimé : confirmez explicitement avant de le renuméroter." }
+        }
+        const lock = CashJournalRepository.closureLockForDate(p.payment_date, p.receipt_number)
+        if (!bypassZ && lock.locked) {
+          return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+        }
+        try {
+          PaymentRepository.bumpReceiptHighWaterFromLocal()
+        } catch {}
+        const oldRec = String(p.receipt_number || '')
+        const stMatch = oldRec.match(/^REC-\d{4}-([A-Z0-9]+)-/)
+        const station = stMatch ? stMatch[1] : undefined
+        const newRec = PaymentRepository.generateReceiptNumber(p.school_year || currentSchoolYear(), station)
+        if (!newRec) return { success: false, error: 'Impossible de générer un numéro conforme.' }
+        db.transaction(() => {
+          db.prepare(
+            `UPDATE student_payments
+             SET original_receipt_number = COALESCE(original_receipt_number, ?),
+                 receipt_number = ?, sync_status = 'pending', updated_at = ?, version = version + 1
+             WHERE id = ?`
+          ).run(oldRec || null, newRec, nowIso, paymentId)
+          addToSyncQueue('student_payments', paymentId, 'update', db.prepare('SELECT * FROM student_payments WHERE id = ?').get(paymentId))
+          const mirrors = db.prepare('SELECT id FROM cash_journal WHERE related_payment_id = ? AND deleted = 0').all(paymentId) as Array<{ id: string }>
+          for (const m of mirrors) {
+            db.prepare(
+              `UPDATE cash_journal
+               SET original_receipt_number = COALESCE(original_receipt_number, ?),
+                   receipt_number = ?, sync_status = 'pending', updated_at = ?
+               WHERE id = ?`
+            ).run(oldRec || null, newRec, nowIso, m.id)
+            addToSyncQueue('cash_journal', m.id, 'update', db.prepare('SELECT * FROM cash_journal WHERE id = ?').get(m.id))
+          }
+        })()
+        trace(`remediation:receipt_compliance_renumber:${paymentId}`, { receipt: oldRec }, { newReceipt: newRec, at: nowIso }, user)
+        syncWithCloud().catch((e) => console.error('[Remediation] sync after receipt renumber:', e))
+        return { success: true, message: `Reçu normalisé : ${oldRec || 'vide'} → ${newRec} (référence d'origine conservée).` }
+      }
+
+      // --- Montants anormaux (0 Ar hors remise ou négatifs) ---
+      case 'resolve_abnormal_amount': {
+        const paymentId = String(params.paymentId || '')
+        const decision = String(params.decision || '')
+        if (!paymentId) return { success: false, error: 'Paiement introuvable.' }
+        if (decision === 'keep_ok') {
+          recordDecision(`abnormal_amount_ok:${paymentId}`, 'ok', user, null, { keptAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after abnormal keep:', e))
+          return { success: true, message: 'Écriture validée telle quelle (partagée entre les postes).' }
+        }
+        const p = db.prepare('SELECT * FROM student_payments WHERE id = ? AND deleted = 0').get(paymentId) as Record<string, any> | undefined
+        if (!p) return { success: false, error: 'Paiement introuvable.' }
+        const lock = CashJournalRepository.closureLockForDate(p.payment_date, p.receipt_number)
+        if (!bypassZ && lock.locked) {
+          return { success: false, error: `Journée scellée par Ticket Z (${lock.label || 'Z'}). Déverrouillage formel requis.` }
+        }
+        if (decision === 'to_discount') {
+          db.transaction(() => {
+            db.prepare("UPDATE student_payments SET payment_method = 'discount', sync_status = 'pending', updated_at = ? WHERE id = ?").run(nowIso, paymentId)
+            addToSyncQueue('student_payments', paymentId, 'update', db.prepare('SELECT * FROM student_payments WHERE id = ?').get(paymentId))
+            const mirrors = db.prepare('SELECT id FROM cash_journal WHERE related_payment_id = ? AND deleted = 0').all(paymentId) as Array<{ id: string }>
+            for (const m of mirrors) {
+              db.prepare("UPDATE cash_journal SET payment_method = 'discount', sync_status = 'pending', updated_at = ? WHERE id = ?").run(nowIso, m.id)
+              addToSyncQueue('cash_journal', m.id, 'update', db.prepare('SELECT * FROM cash_journal WHERE id = ?').get(m.id))
+            }
+          })()
+          trace(`remediation:abnormal_to_discount:${paymentId}`, { payment_method: p.payment_method }, { payment_method: 'discount', at: nowIso }, user)
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after discount convert:', e))
+          return { success: true, message: "Paiement passé en « Remise (discount) » et propagé." }
+        }
+        if (decision === 'archive') {
+          db.transaction(() => {
+            db.prepare("UPDATE student_payments SET deleted = 1, sync_status = 'pending', updated_at = ? WHERE id = ?").run(nowIso, paymentId)
+            addToSyncQueue('student_payments', paymentId, 'delete', { id: paymentId, deleted: true, updated_at: nowIso })
+            const mirrors = db.prepare('SELECT id FROM cash_journal WHERE related_payment_id = ? AND deleted = 0').all(paymentId) as Array<{ id: string }>
+            for (const m of mirrors) {
+              db.prepare("UPDATE cash_journal SET deleted = 1, sync_status = 'pending', updated_at = ? WHERE id = ?").run(nowIso, m.id)
+              addToSyncQueue('cash_journal', m.id, 'delete', { id: m.id, deleted: true, updated_at: nowIso })
+            }
+          })()
+          trace(`remediation:abnormal_archive:${paymentId}`, { amount: p.amount }, { archivedAt: nowIso }, user)
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after abnormal archive:', e))
+          return { success: true, message: 'Écriture archivée et propagée au Cloud.' }
+        }
+        return { success: false, error: 'Décision attendue : to_discount, archive ou keep_ok.' }
+      }
+
+      // --- Rapprochement physique PASCOMA (marquer Quitté ou confirmer présent) ---
+      case 'resolve_pascoma_candidate': {
+        const studentId = String(params.studentId || '')
+        const decision = String(params.decision || '')
+        if (!studentId) return { success: false, error: 'Élève introuvable.' }
+        if (decision === 'confirm_present') {
+          recordDecision(`pascoma_present:${studentId}`, 'present', user, null, { confirmedAt: nowIso })
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after pascoma present:', e))
+          return { success: true, message: 'Présence confirmée pour cet élève et partagée sur tous les postes.' }
+        }
+        if (decision === 'mark_departed') {
+          const depDate = String(params.departureDate || params.suggestedDepartureDate || '2026-09-30').slice(0, 10)
+          const st = db.prepare('SELECT id, first_name, last_name, departure_date FROM students WHERE id = ? AND deleted = 0').get(studentId) as Record<string, any> | undefined
+          if (!st) return { success: false, error: 'Élève introuvable.' }
+          db.prepare("UPDATE students SET departure_date = ?, sync_status = 'pending', updated_at = ? WHERE id = ?").run(depDate, nowIso, studentId)
+          addToSyncQueue('students', studentId, 'update', db.prepare('SELECT * FROM students WHERE id = ?').get(studentId))
+          trace(`remediation:pascoma_departed:${studentId}`, { departure_date: st.departure_date }, { departure_date: depDate, at: nowIso }, user)
+          syncWithCloud().catch((e) => console.error('[Remediation] sync after pascoma departure:', e))
+          return { success: true, message: `${st.last_name} ${st.first_name} marqué(e) Quitté(e) (${depDate}) et synchronisé(e) sur tous les postes.` }
+        }
+        return { success: false, error: 'Décision attendue : mark_departed ou confirm_present.' }
       }
 
       // --- Simple marquage consulté (aucune modification de donnée) ---

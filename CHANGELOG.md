@@ -3,6 +3,28 @@
 Toutes les modifications notables apportées à ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/) et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [2.5.0] - 2026-12-01
+
+### 🚀 Assistant de Cohérence Intelligent, Rapprochement PASCOMA & Convergence Multi-Postes Complète
+
+- **Contournement Ticket Z Direction Actif par Défaut & Mémorisé (`useAssistantStore`, `DataConsistencyAssistant.tsx`)** :
+  - L'option *« Outrepasser le Ticket Z (Direction) »* est désormais activée par défaut et conservée d'un onglet à l'autre avec double validation pour toute écriture financière et traçabilité complète dans `settings_history`.
+  - Mémorisation de la position de scroll, du filtre et de l'état déplié/replié des catégories lors des allers-retours vers une fiche élève ou la *Traçabilité*.
+  - Ajout d'un lien direct **« Voir la fiche paiements de l'élève »** sur tous les constats liés à un élève (avec retour automatique vers l'Assistant).
+- **Collisions de Reçus (Option A) & Recherche Ancien Numéro (`remediation.service.ts`, `payment.repository.ts`, `PaymentTraceability.tsx`)** :
+  - Les collisions dont une écriture n'a jamais été imprimée sont classées en correction automatique sûre (renumérotation de la pièce non imprimée en conservant l'ancien numéro dans `original_receipt_number`).
+  - La recherche et le tableau *Traçabilité des paiements* affichent et recherchent également par `original_receipt_number`.
+- **Candidats Doublons & Fusion Intelligente (`remediation.service.ts`, `sync.service.ts`)** :
+  - Prise en compte de la `description` / article (fin des 29 faux positifs d'articles d'uniforme distincts au même prix le même jour) dans le scanner et dans `mergeStudentRecordsSafe`, avec `updated_at` systématique lors des suppressions.
+- **Journal Orphelin Vérifié vs Fiche Élève (`resolve_orphan_journal`)** :
+  - Résolution automatique de l'élève depuis le libellé si `related_student_id` est vide, vérification automatique de couverture par un paiement actif existant (badge vert vs alerte rouge), et bouton **« Recréer le paiement lié »** sans double comptage caisse.
+- **Clarté pour Utilisateur Non-Technique (`remediation.service.ts`, `DataConsistencyAssistant.tsx`)** :
+  - Validation dynamique des reçus `REC-YYYYstart` et `REC-YYYYend` dans un même exercice scolaire (fin des faux positifs `REC-2027-*` en `2026-2027`).
+  - Liste détaillée et actionnable pour *Conformité reçus*, *Montants anormaux* (*Passer en Remise*, *Archiver*), *Signaux d'audit* récents, *Journées sans clôture* (uniquement à partir du `2026-12-01`) et *Vérification liste physique PASCOMA (2026-2027)*.
+- **Partage Multi-Postes & Convergence Complète (`sync.service.ts`)** :
+  - Synchronisation bidirectionnelle en deep-merge des décisions de remédiation (`remediation_decisions` dans `settings`) pour que les validations prises sur un PC s'appliquent à tous les postes.
+  - Correction de `runDeepConvergence()` : pagination `> 1000` lignes sur les tombstones et prise en charge des suppressions/manquants sur `student_fees`.
+
 ## [2.4.9] - 2026-11-25
 
 ### ✨ Assistant de Cohérence Enrichi, Tarifs Bus « Variable » & Assainissement Cloud
