@@ -8,7 +8,8 @@ export const LOCAL_ONLY_SETTINGS = new Set([
   'email_logs',
   'email_last_sent_date',
   'forensic_audit_last_version',
-  'last_executed_remote_command_id'
+  'last_executed_remote_command_id',
+  'v252_deep_convergence_done'
 ])
 
 export class SettingsRepository {

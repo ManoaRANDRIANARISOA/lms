@@ -185,25 +185,35 @@ function cleanYear(val: unknown): string {
 }
 
 async function fetchAllCloudTableRows(tableName: string): Promise<any[]> {
-  const out: any[] = []
-  let page = 0
-  const pageSize = 1000
-  for (;;) {
-    const from = page * pageSize
-    const pkCol = tableName === 'settings' ? 'key' : 'id'
-    const { data, error } = await supabase
-      .from(tableName)
-      .select('*')
-      .order(pkCol, { ascending: true })
-      .range(from, from + pageSize - 1)
-    if (error) throw new Error(`${tableName}: ${error.message}`)
-    if (!data || data.length === 0) break
-    out.push(...data)
-    if (data.length < pageSize) break
-    page++
-    if (page > 200) break
+  const fetchAttempt = async (): Promise<any[]> => {
+    const out: any[] = []
+    let page = 0
+    const pageSize = 1000
+    for (;;) {
+      const from = page * pageSize
+      const pkCol = tableName === 'settings' ? 'key' : 'id'
+      const { data, error } = await supabase
+        .from(tableName)
+        .select('*')
+        .order(pkCol, { ascending: true })
+        .range(from, from + pageSize - 1)
+      if (error) throw new Error(`${tableName}: ${error.message}`)
+      if (!data || data.length === 0) break
+      out.push(...data)
+      if (data.length < pageSize) break
+      page++
+      if (page > 200) break
+    }
+    return out
   }
-  return out
+  try {
+    return await fetchAttempt()
+  } catch (firstErr) {
+    await new Promise((r) => setTimeout(r, 1200))
+    return await fetchAttempt().catch(() => {
+      throw firstErr
+    })
+  }
 }
 
 function getActiveSchoolYearLocal(): string {
@@ -379,9 +389,14 @@ export async function runForensicAudit(options: { uploadToCloud?: boolean } = {}
   const settingsDiffs: Array<{ key: string; differs: boolean; summary: string }> = []
 
   try {
-    const fetched = await Promise.all(
-      AUDITED_TABLES.map((t) => fetchAllCloudTableRows(t.table).then((rows) => ({ table: t.table, rows })))
-    )
+    const fetched: Array<{ table: string; rows: any[] }> = []
+    for (let idx = 0; idx < AUDITED_TABLES.length; idx += 3) {
+      const chunk = AUDITED_TABLES.slice(idx, idx + 3)
+      const part = await Promise.all(
+        chunk.map((t) => fetchAllCloudTableRows(t.table).then((rows) => ({ table: t.table, rows })))
+      )
+      fetched.push(...part)
+    }
     for (const item of fetched) {
       cloudTablesData[item.table] = item.rows
     }
@@ -761,9 +776,13 @@ export async function runForensicAudit(options: { uploadToCloud?: boolean } = {}
   let uploaded = false
   let uploadError: string | undefined
   if (options.uploadToCloud) {
-    const upRes = await uploadForensicAuditToCloud(report)
-    uploaded = upRes.success
-    uploadError = upRes.error
+    if (!cloudAvailable) {
+      uploadError = cloudError || 'Serveur Cloud inaccessible au moment du contrôle'
+    } else {
+      const upRes = await uploadForensicAuditToCloud(report)
+      uploaded = upRes.success
+      uploadError = upRes.error
+    }
   }
 
   return { success: true, report, uploaded, uploadError }

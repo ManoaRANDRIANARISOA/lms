@@ -187,21 +187,31 @@ export const ForensicAuditPanel: React.FC<ForensicPanelProps> = ({ visible }) =>
                   <span className={`text-[10px] opacity-80`}>v{a.appVersion}</span>
                   <span
                     className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                      count === 0
-                        ? active
-                          ? 'bg-emerald-400/30 text-white'
-                          : 'bg-emerald-100 text-emerald-800'
-                        : active
-                          ? 'bg-rose-400/30 text-white'
-                          : 'bg-amber-100 text-amber-800'
+                      !a.cloudAvailable
+                        ? 'bg-rose-100 text-rose-800'
+                        : count === 0
+                          ? active
+                            ? 'bg-emerald-400/30 text-white'
+                            : 'bg-emerald-100 text-emerald-800'
+                          : active
+                            ? 'bg-rose-400/30 text-white'
+                            : 'bg-amber-100 text-amber-800'
                     }`}
                   >
-                    {count === 0 ? '0 écart' : `${count} écart(s)`}
+                    {!a.cloudAvailable ? 'Cloud hors-ligne' : count === 0 ? '0 écart' : `${count} écart(s)`}
                   </span>
                 </button>
               )
             })}
           </div>
+
+          {current && !current.cloudAvailable && (
+            <div className="bg-rose-50 border border-rose-300 text-rose-900 rounded-lg p-3 text-xs flex items-center justify-between gap-2">
+              <span>
+                <b>Attention :</b> ce rapport a été généré alors que le serveur Cloud était injoignable ({current.cloudError || 'coupure réseau'}). Relancez l&apos;audit lorsque ce poste est connecté.
+              </span>
+            </div>
+          )}
 
           {current && (
             <div className="space-y-4">

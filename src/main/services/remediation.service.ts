@@ -28,7 +28,7 @@ import { CashJournalRepository } from '../database/repositories/cashjournal.repo
 import { PaymentRepository } from '../database/repositories/payment.repository'
 import { getCurrentUser } from '../auth/auth.service'
 import { PASCOMA_27_STUDENTS } from '../data/pascoma_27'
-import { computeRowFieldDiffs, FIELD_LABEL_FR } from './field-comparator'
+import { computeRowFieldDiffs, FIELD_LABEL_FR, formatFriendlyFieldValue } from './field-comparator'
 
 export interface RemediationFinding {
   id: string
@@ -710,7 +710,9 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
                   field: d.field,
                   fieldLabel: FIELD_LABEL_FR[d.field] || d.field,
                   localVal: d.localVal,
-                  cloudVal: d.cloudVal
+                  cloudVal: d.cloudVal,
+                  localValFr: formatFriendlyFieldValue(d.field, d.localVal),
+                  cloudValFr: formatFriendlyFieldValue(d.field, d.cloudVal)
                 }))
               })
             }
@@ -755,21 +757,31 @@ export async function scanStationInconsistencies(): Promise<RemediationScanResul
     }
 
     for (const dv of divergenceList.slice(0, 120)) {
+      const lMs = Date.parse(dv.localUpdatedAt || '') || 0
+      const cMs = Date.parse(dv.cloudUpdatedAt || '') || 0
+      const recommendedChoice = cMs > lMs + 1000 ? 'apply_cloud' : lMs > cMs + 1000 ? 'keep_local' : 'apply_cloud'
+      const recReason =
+        cMs > lMs + 1000
+          ? `Conseil : prendre la version du serveur commun (modifiée plus récemment le ${dv.cloudUpdatedAt.slice(0, 10)}).`
+          : lMs > cMs + 1000
+            ? `Conseil : garder la version de ce PC (modifiée plus récemment le ${dv.localUpdatedAt.slice(0, 10)}).`
+            : `Vérifier les deux valeurs ci-dessous et choisir celle qui correspond à la réalité du terrain.`
       findings.push({
         id: `field_divergence:${dv.table}:${dv.id}`,
         category: 'field_divergence',
         classification: 'decision',
         severity: dv.table === 'student_payments' || dv.table === 'cash_journal' ? 'high' : 'medium',
-        title: `Divergence de champs (${dv.tableLabel}) — ${dv.label}`,
-        detail: `${dv.diffs.length} champ(s) diffèrent entre ce PC (sync_status=${dv.syncStatus}) et Supabase : ${dv.diffs
-          .map((d) => `${d.fieldLabel} (${String(d.localVal ?? 'vide')} vs ${String(d.cloudVal ?? 'vide')})`)
+        title: `Information différente (${dv.tableLabel}) — ${dv.label}`,
+        detail: `${dv.diffs.length} information(s) diffère(nt) entre ce PC et le serveur commun : ${dv.diffs
+          .map((d: any) => `${d.fieldLabel} (${d.localValFr || 'vide'} vs ${d.cloudValFr || 'vide'})`)
           .join(' • ')}.`,
-        recommendation: `Comparer les deux valeurs et choisir explicitement : soit « Garder ce PC et envoyer vers Supabase », soit « Appliquer la version Supabase ». Aucun écrasement automatique.`,
+        recommendation: recReason,
         action: 'resolve_field_divergence',
         params: { table: dv.table, recordId: dv.id },
         affectedCount: 1,
         evidence: {
           ...dv,
+          recommendedChoice,
           totalDivergenceCount: divergenceList.length
         }
       })

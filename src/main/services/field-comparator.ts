@@ -24,6 +24,13 @@ export const COMPARE_IGNORE_COLS = new Set([
   'last_login' // propre à chaque poste
 ])
 
+// Métadonnées d'impression convergées automatiquement par MAX(local, cloud), jamais présentées à l'arbitrage humain
+export const PRINT_META_COLS = new Set([
+  'print_count',
+  'last_printed_at',
+  'last_printed_by'
+])
+
 export const BOOLEAN_COMPARE_COLS = new Set([
   'deleted',
   'active',
@@ -136,7 +143,10 @@ function canonicalJson(v: unknown): unknown {
 
 export function normalizeFieldValue(col: string, val: unknown): unknown {
   if (BOOLEAN_COMPARE_COLS.has(col)) {
-    return val === true || val === 1 || val === '1' || val === 'true' || val === 1.0
+    if (val === true || val === 1 || val === 1.0) return true
+    if (val === false || val === 0 || val === 0.0 || val === null || val === undefined) return false
+    const s = String(val).trim().toLowerCase()
+    return s === '1' || s === '1.0' || s === 'true'
   }
 
   if (NUMERIC_COMPARE_COLS.has(col)) {
@@ -179,13 +189,15 @@ export function normalizeFieldValue(col: string, val: unknown): unknown {
 export function computeRowFieldDiffs(
   table: string,
   localRow: Record<string, unknown>,
-  cloudRow: Record<string, unknown>
+  cloudRow: Record<string, unknown>,
+  options: { includePrintMeta?: boolean } = {}
 ): FieldDiff[] {
   const diffs: FieldDiff[] = []
   const keys = new Set([...Object.keys(localRow), ...Object.keys(cloudRow)])
 
   for (const col of keys) {
     if (COMPARE_IGNORE_COLS.has(col)) continue
+    if (!options.includePrintMeta && PRINT_META_COLS.has(col)) continue
     // Ignore local-only columns missing from Cloud row schema
     if (!(col in cloudRow) || !(col in localRow)) continue
     // cash_closures has no deleted column on Supabase
@@ -258,7 +270,53 @@ export const FIELD_LABEL_FR: Record<string, string> = {
   cnaps_rate: 'Taux CNAPS',
   irsa_rate: 'Taux IRSA',
   hours_worked: 'Heures travaillées',
-  payroll_start_date: 'Début paie'
+  payroll_start_date: 'Début paie',
+  is_personnel_child: 'Enfant du personnel',
+  parent_personnel_id: 'Parent membre du personnel',
+  fram_paid_by_parent: 'FRAM payé par parent',
+  uniform_tshirt_purchased: 'T-shirt acheté',
+  uniform_apron_purchased: 'Tablier acheté',
+  uniform_shorts_purchased: 'Short acheté',
+  uniform_badge_purchased: 'Badge acheté',
+  place_of_birth: 'Lieu de naissance',
+  previous_school: 'Ancienne école',
+  father_profession: 'Profession du père',
+  mother_profession: 'Profession de la mère',
+  guardian_profession: 'Profession du tuteur',
+  email: 'E-mail',
+  category: 'Catégorie',
+  subcategory: 'Sous-catégorie',
+  department: 'Département',
+  notes: 'Notes',
+  status: 'Statut',
+  username: 'Identifiant',
+  full_name: 'Nom complet',
+  role: 'Rôle',
+  active: 'Actif'
+}
+
+export function formatFriendlyFieldValue(col: string, val: unknown): string {
+  if (val === null || val === undefined || String(val).trim() === '' || String(val).trim() === 'null') {
+    return '(vide)'
+  }
+  if (BOOLEAN_COMPARE_COLS.has(col)) {
+    return normalizeFieldValue(col, val) ? 'Oui' : 'Non'
+  }
+  if (DATE_ONLY_COMPARE_COLS.has(col)) {
+    const iso = String(val).slice(0, 10)
+    if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+      const [y, m, d] = iso.split('-')
+      return `${d}/${m}/${y}`
+    }
+  }
+  if (col === 'amount' || col === 'monthly_tuition' || col === 'bus_monthly_fee' || col === 'canteen_daily_rate' || col === 'amount_due' || col === 'amount_paid') {
+    const n = Number(val)
+    if (Number.isFinite(n)) return `${n.toLocaleString('fr-FR')} Ar`
+  }
+  if (col === 'school_year') {
+    return String(val).replace(/^["']+|["']+$/g, '').trim()
+  }
+  return String(val).trim()
 }
 
 export function normalizePersonName(s: string | null | undefined): string {

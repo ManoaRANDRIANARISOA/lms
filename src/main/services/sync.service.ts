@@ -121,7 +121,8 @@ export const LOCAL_ONLY_SETTINGS = new Set([
   'email_logs',
   'email_last_sent_date',
   'forensic_audit_last_version',
-  'last_executed_remote_command_id'
+  'last_executed_remote_command_id',
+  'v252_deep_convergence_done'
 ])
 
 
@@ -1574,6 +1575,40 @@ export async function runDeepConvergence(): Promise<{
       alignSubjectsTx()
     }
 
+    // 2.5b Align local users by username (évite les divergences UUID inter-postes comme dinah-compta)
+    const remoteUsers = await fetchAllRemoteRows('users', '*', true)
+    if (remoteUsers.length > 0) {
+      db.pragma('foreign_keys = OFF')
+      try {
+        const alignUsersTx = db.transaction(() => {
+          for (const remU of remoteUsers) {
+            const localSameUser = db
+              .prepare('SELECT id, username FROM users WHERE lower(trim(username)) = lower(trim(?)) AND id != ?')
+              .get(remU.username, remU.id) as { id: string; username: string } | undefined
+            if (localSameUser) {
+              const oldId = localSameUser.id
+              const newId = remU.id
+              const conflictId = db.prepare('SELECT id FROM users WHERE id = ?').get(newId)
+              if (!conflictId) {
+                try {
+                  db.prepare('UPDATE sessions SET user_id = ? WHERE user_id = ?').run(newId, oldId)
+                } catch {}
+                try {
+                  db.prepare('UPDATE audit_logs SET user_id = ? WHERE user_id = ?').run(newId, oldId)
+                } catch {}
+                db.prepare("UPDATE users SET id = ?, sync_status = 'synced' WHERE id = ?").run(newId, oldId)
+                db.prepare("DELETE FROM sync_queue WHERE table_name = 'users' AND record_id = ?").run(oldId)
+              }
+            }
+          }
+        })
+        alignUsersTx()
+      } finally {
+        db.pragma('foreign_keys = ON')
+      }
+      insertMissingRowsFromCloud('users', remoteUsers, true)
+    }
+
     // 2.6 Deep Pull paginé de toutes les tables critiques (sans doublon de code)
     const remoteEvents = await fetchAllRemoteRows('parent_events', '*', true)
     insertMissingRowsFromCloud('parent_events', remoteEvents, true)
@@ -1583,6 +1618,50 @@ export async function runDeepConvergence(): Promise<{
 
     const remoteCash = await fetchAllRemoteRows('cash_journal', '*', true)
     result.cashImported += insertMissingRowsFromCloud('cash_journal', remoteCash, true)
+
+    // 2.6b Convergence monotone des compteurs d'impression (MAX(local, cloud) sans arbitrage humain)
+    const convergePrintTracking = async (tbl: 'student_payments' | 'cash_journal', rRows: any[]) => {
+      if (!rRows.length) return
+      const localMap = new Map<string, { print_count: number; last_printed_at: string | null; last_printed_by: string | null }>()
+      for (const lr of db.prepare(`SELECT id, print_count, last_printed_at, last_printed_by FROM ${tbl} WHERE deleted = 0`).all() as any[]) {
+        localMap.set(String(lr.id), {
+          print_count: Number(lr.print_count || 0),
+          last_printed_at: lr.last_printed_at ? String(lr.last_printed_at) : null,
+          last_printed_by: lr.last_printed_by ? String(lr.last_printed_by) : null
+        })
+      }
+      const pullUpdates: Array<{ id: string; pc: number; at: string | null; by: string | null }> = []
+      const pushUpdates: Array<{ id: string; pc: number; at: string | null; by: string | null }> = []
+      for (const cr of rRows) {
+        const loc = localMap.get(String(cr.id))
+        if (!loc) continue
+        const cPc = Number(cr.print_count || 0)
+        const cAt = cr.last_printed_at ? String(cr.last_printed_at) : null
+        const cBy = cr.last_printed_by ? String(cr.last_printed_by) : null
+        if (cPc > loc.print_count || (cPc === loc.print_count && cPc > 0 && cAt && !loc.last_printed_at)) {
+          pullUpdates.push({ id: String(cr.id), pc: Math.max(cPc, loc.print_count), at: cAt || loc.last_printed_at, by: cBy || loc.last_printed_by })
+        } else if (loc.print_count > cPc || (loc.print_count === cPc && loc.print_count > 0 && loc.last_printed_at && !cAt)) {
+          pushUpdates.push({ id: String(cr.id), pc: loc.print_count, at: loc.last_printed_at || cAt, by: loc.last_printed_by || cBy })
+        }
+      }
+      if (pullUpdates.length > 0) {
+        const pullTx = db.transaction(() => {
+          const stmt = db.prepare(`UPDATE ${tbl} SET print_count = ?, last_printed_at = ?, last_printed_by = ? WHERE id = ?`)
+          for (const u of pullUpdates) stmt.run(u.pc, u.at, u.by, u.id)
+        })
+        pullTx()
+      }
+      const nowIsoPrint = new Date().toISOString()
+      for (const u of pushUpdates.slice(0, 200)) {
+        await supabase
+          .from(tbl)
+          .update({ print_count: u.pc, last_printed_at: u.at, last_printed_by: u.by, updated_at: nowIsoPrint })
+          .eq('id', u.id)
+          .eq('deleted', false)
+      }
+    }
+    await convergePrintTracking('student_payments', remotePayments).catch(() => {})
+    await convergePrintTracking('cash_journal', remoteCash).catch(() => {})
 
     const remoteFees = await fetchAllRemoteRows('student_fees', '*', true)
     result.feesImported += insertMissingRowsFromCloud('student_fees', remoteFees, true)
@@ -1886,7 +1965,7 @@ export async function syncWithCloud(forceFullSync: boolean = false) {
           import('./forensic-audit.service')
             .then(({ runForensicAudit }) => runForensicAudit({ uploadToCloud: true }))
             .then((res) => {
-              if (res?.uploaded) {
+              if (res?.uploaded && res?.report?.cloudAvailable) {
                 db.prepare(
                   "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('forensic_audit_last_version', ?, CURRENT_TIMESTAMP)"
                 ).run(JSON.stringify(appVer))
@@ -3978,22 +4057,22 @@ export function startPeriodicSync() {
   setTimeout(async () => {
     try {
       const row = db
-        .prepare("SELECT value FROM settings WHERE key = 'v2311_deep_convergence_done'")
+        .prepare("SELECT value FROM settings WHERE key = 'v252_deep_convergence_done'")
         .get() as { value: string } | undefined
       if (!row || !row.value) {
-        console.log('[Sync] Launching automatic initial deep convergence for v2.3.11...')
+        console.log('[Sync] Launching automatic initial deep convergence for v2.5.2...')
         const convRes = await runDeepConvergence().catch((e) => {
           console.warn('[Sync] Auto deep convergence note:', e)
           return null
         })
         if (convRes && convRes.success) {
           db.prepare(
-            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('v2311_deep_convergence_done', 'true', CURRENT_TIMESTAMP)"
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('v252_deep_convergence_done', 'true', CURRENT_TIMESTAMP)"
           ).run()
         }
       }
 
-      // Volumetric Parity Self-Healing (v2.4.0) : couvre paiements, élèves ET fiches de frais.
+      // Volumetric Parity Self-Healing (v2.5.2) : couvre paiements, caisse, élèves ET fiches de frais.
       // Un écart persistant déclenche une convergence complète (pull intégral), au plus une
       // fois toutes les 6 heures pour éviter les boucles de rattrapage à chaque démarrage.
       try {
@@ -4006,9 +4085,10 @@ export function startPeriodicSync() {
         if (cooldownOk) {
           // event_payments : colonne `deleted` ajoutée côté Cloud + local (migration tracée v2.4.1).
           const parityTables: Array<{ table: string; tolerance: number; filterDeleted: boolean }> = [
-            { table: 'student_payments', tolerance: 5, filterDeleted: true },
+            { table: 'student_payments', tolerance: 2, filterDeleted: true },
+            { table: 'cash_journal', tolerance: 2, filterDeleted: true },
             { table: 'students', tolerance: 2, filterDeleted: true },
-            { table: 'student_fees', tolerance: 5, filterDeleted: true },
+            { table: 'student_fees', tolerance: 2, filterDeleted: true },
             { table: 'parent_events', tolerance: 1, filterDeleted: true },
             { table: 'event_payments', tolerance: 5, filterDeleted: true }
           ]

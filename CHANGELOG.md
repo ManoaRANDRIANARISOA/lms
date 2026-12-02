@@ -3,6 +3,19 @@
 Toutes les modifications notables apportées à ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/) et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [2.5.2] - 2026-12-03
+
+### ✨ Suppression des Faux Positifs Techniques, Convergence Complète & Français Clair
+
+- **Suppression des 112+ faux positifs dans l'Assistant (`field-comparator.ts`, `remediation.service.ts`)** :
+  - Reconnaissance des chaînes SQLite `'1.0'` / `'0.0'` comme équivalentes aux booléens `true` / `false` (`is_personnel_child` sur 42 élèves).
+  - Exclusion des compteurs techniques d'impression (`print_count`, `last_printed_at`, `last_printed_by`) de l'arbitrage humain dans l'Assistant.
+  - Simplification complète en français non-technique (*Oui / Non*, montants en *Ar*, dates `JJ/MM/AAAA`, conseil automatique, libellés *« Sur ce PC »* vs *« Sur le serveur commun »*).
+- **Convergence automatique `users`, impressions & C2 (`sync.service.ts`)** :
+  - Alignement automatique des UUID utilisateurs par identifiant (`username`, ex. `dinah-compta`), convergence monotone `MAX(print_count)` sur `student_payments` et `cash_journal`, ajout de `cash_journal` à l'auto-contrôle volumétrique et exécution unique automatique de `runDeepConvergence()` au passage en `v2.5.2`.
+- **Fiabilité de l'audit forensique (`forensic-audit.service.ts`, `ForensicAuditPanel.tsx`)** :
+  - Requêtes par lots de 3 avec reprise sur erreur réseau, blocage d'envoi Cloud lorsqu'internet est indisponible (`cloudAvailable === false`) et bandeau d'alerte explicite si un rapport hors-ligne existait.
+
 ## [2.5.1] - 2026-12-01
 
 ### 🔍 Fiabilisation Définitive de la Synchronisation & Audit Forensique Multi-Postes
