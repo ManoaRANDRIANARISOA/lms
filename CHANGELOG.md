@@ -3,6 +3,14 @@
 Toutes les modifications notables apportées à ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/) et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [2.5.3] - 2026-12-03
+
+### 🔧 Fiabilisation de l'Auto-Updater Windows
+
+- **Verrou anti-double téléchargement (`updater.service.ts`, `UpdateModal.tsx`)** :
+  - Ajout d'un verrou unique sur `UpdaterService.checkForUpdates()` empêchant le démarrage simultané de deux téléchargements (qui provoquait `ENOENT: rename temp-*.exe` lorsqu'une vérification manuelle coïncidait avec la vérification automatique au démarrage).
+  - Vérification de l'existence réelle du fichier `.exe` avant d'afficher *Redémarrer & Installer* ou d'appeler `quitAndInstall()`, et bouton **« Réessayer le téléchargement »** en cas d'erreur réseau.
+
 ## [2.5.2] - 2026-12-03
 
 ### ✨ Suppression des Faux Positifs Techniques, Convergence Complète & Français Clair

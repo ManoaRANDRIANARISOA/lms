@@ -5,7 +5,7 @@
  * when a new release is published to GitHub Releases.
  */
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { Dialog } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Sparkles, Download, CheckCircle, RefreshCw, AlertCircle } from 'lucide-react'
@@ -31,6 +31,8 @@ export const UpdateModal: React.FC = () => {
   const [isDownloaded, setIsDownloaded] = useState(false)
   const [isInstalling, setIsInstalling] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const isOpenRef = useRef(isOpen)
+  isOpenRef.current = isOpen
 
   useEffect(() => {
     if (!window.api?.updater) return
@@ -68,8 +70,12 @@ export const UpdateModal: React.FC = () => {
     })
 
     const unsubError = window.api.updater.onError((err) => {
-      // Only show error if modal is already open
-      if (isOpen) {
+      setProgress(null)
+      setIsInstalling(false)
+      if (err.error && (err.error.includes('ENOENT') || err.error.includes('introuvable'))) {
+        setIsDownloaded(false)
+      }
+      if (isOpenRef.current) {
         setErrorMsg(err.error)
       }
     })
@@ -81,7 +87,7 @@ export const UpdateModal: React.FC = () => {
       unsubDownloaded()
       unsubError()
     }
-  }, [isOpen])
+  }, [])
 
   const handleInstall = async () => {
     setIsInstalling(true)
@@ -158,6 +164,18 @@ export const UpdateModal: React.FC = () => {
             >
               <CheckCircle className="w-3.5 h-3.5" />
               {isInstalling ? 'Redémarrage...' : 'Redémarrer & Installer'}
+            </Button>
+          ) : errorMsg ? (
+            <Button
+              size="sm"
+              onClick={async () => {
+                setErrorMsg(null)
+                await window.api.updater.check()
+              }}
+              className="text-xs bg-blue-600 hover:bg-blue-700 text-white font-semibold flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Réessayer le téléchargement
             </Button>
           ) : (
             <div className="flex items-center gap-2 text-xs text-gray-500 font-medium">
